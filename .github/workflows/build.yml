@@ -1,0 +1,108 @@
+name: Build
+
+on:
+    workflow_dispatch:
+        inputs:
+            release:
+                description: Create or update the <revision>-minion.<n> release with the SDKs
+                type: boolean
+                default: false
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        name: ${{ matrix.target }}
+        runs-on: windows-latest
+        timeout-minutes: 120
+        strategy:
+            fail-fast: false
+            matrix:
+                target: [windows-x64, windows-arm64]
+        defaults:
+            run:
+                shell: pwsh
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Use the runner's work disk
+              run: Add-Content $env:GITHUB_ENV "HERMES_SDK_WORK=$env:RUNNER_TEMP\hermes-sdk-work"
+
+            - name: Sync
+              run: ./build.ps1 sync
+
+            # windows-arm64 is cross-compiled; it builds an x64 hermesc first.
+            - name: Build
+              run: ./build.ps1 build ${{ matrix.target }}
+
+            - name: Smoke test
+              if: matrix.target == 'windows-x64'
+              run: ./build.ps1 test windows-x64
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: hermes-sdk-${{ matrix.target }}
+                  path: out/hermes-sdk-${{ matrix.target }}.zip
+                  compression-level: 0
+                  if-no-files-found: error
+
+    test-arm64:
+        name: windows-arm64 smoke test
+        needs: build
+        runs-on: windows-11-arm
+        timeout-minutes: 30
+        defaults:
+            run:
+                shell: pwsh
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: hermes-sdk-windows-arm64
+                  path: out
+
+            - name: Use the runner's work disk
+              run: Add-Content $env:GITHUB_ENV "HERMES_SDK_WORK=$env:RUNNER_TEMP\hermes-sdk-work"
+
+            # Builds test/ natively with MSVC and runs it on the cross-compiled DLL.
+            - name: Smoke test
+              run: ./build.ps1 test windows-arm64
+
+    release:
+        if: >-
+            ${{ !cancelled() && inputs.release && needs.build.result == 'success' &&
+                needs.test-arm64.result == 'success' }}
+        needs: [build, test-arm64]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/download-artifact@v4
+              with:
+                  path: out
+                  pattern: hermes-sdk-*
+                  merge-multiple: true
+
+            - name: Publish
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  revision=$(tr -d '[:space:]' < REVISION)
+                  tag=$revision-minion.$(tr -d '[:space:]' < RELEASE)
+
+                  cd out
+                  sha256sum hermes-sdk-*.zip > SHA256SUMS
+                  cat SHA256SUMS
+
+                  if gh release view "$tag" > /dev/null 2>&1; then
+                      gh release upload "$tag" hermes-sdk-*.zip SHA256SUMS --clobber
+                  else
+                      gh release create "$tag" hermes-sdk-*.zip SHA256SUMS \
+                          --target "$GITHUB_SHA" \
+                          --title "$tag" \
+                          --notes "Hermes hermesvm.dll and JSI headers for Windows x64 and arm64, built from facebook/hermes@$revision."
+                  fi
