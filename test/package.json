@@ -1,0 +1,8 @@
+{
+    "name": "hermes-sdk-smoke-test",
+    "private": true,
+    "description": "Pins the hermes-compiler whose bytecode the smoke test runs.",
+    "devDependencies": {
+        "hermes-compiler": "260318099.0.8"
+    }
+}
