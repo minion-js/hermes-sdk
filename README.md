@@ -9,14 +9,15 @@ bytecode as its Android host.
   `hermes-compiler@260318099.0.8` and `com.facebook.hermes:hermes-android:260318099.0.8`, which
   Minion pins. Both run Hermes bytecode (HBC) version 99.
 - Targets: `windows-x64` and `windows-arm64`, for Windows 10 2004 and later.
-- Releases: `<revision>-minion.<n>`, where `<n>` is [`RELEASE`](RELEASE).
+- Releases: `<version>-minion.<n>`, where `<version>` is the `hermes-compiler` version in
+  [`VERSION`](VERSION) and `<n>` is [`RELEASE`](RELEASE).
 
 ## Release assets
 
 ```
-https://github.com/minion-js/hermes-sdk/releases/download/<revision>-minion.<n>/hermes-sdk-windows-x64.zip
-https://github.com/minion-js/hermes-sdk/releases/download/<revision>-minion.<n>/hermes-sdk-windows-arm64.zip
-https://github.com/minion-js/hermes-sdk/releases/download/<revision>-minion.<n>/SHA256SUMS
+https://github.com/minion-js/hermes-sdk/releases/download/<version>-minion.<n>/hermes-sdk-windows-x64.zip
+https://github.com/minion-js/hermes-sdk/releases/download/<version>-minion.<n>/hermes-sdk-windows-arm64.zip
+https://github.com/minion-js/hermes-sdk/releases/download/<version>-minion.<n>/SHA256SUMS
 ```
 
 | Path in the zip | Contents |
@@ -144,13 +145,13 @@ FAIL: bytecode version mismatch: smoke.hbc is HBC version 98, but hermesvm.dll r
 
 Run the **Build** workflow manually. It builds both targets on `windows-latest`, smoke tests x64
 there and arm64 on `windows-11-arm`, and uploads one artifact per target. Select `release` to
-publish the zips and a `SHA256SUMS` file under `<revision>-minion.<n>`.
+publish the zips and a `SHA256SUMS` file under `<version>-minion.<n>`.
 [`build.yml`](.github/workflows/build.yml)
 
 ## Changing the Hermes revision
 
 1. Set `REVISION` to the facebook/hermes commit of the new `hermes-compiler` / `hermes-android`
-   release and reset `RELEASE` to `1`.
+   release, set `VERSION` to that release's version and reset `RELEASE` to `1`.
 2. Update `hermes-compiler` in `test/package.json` and run `npm install --package-lock-only` in
    `test/`.
 3. Run `.\build.ps1 all`. Bump `RELEASE` for every new release on the same revision.

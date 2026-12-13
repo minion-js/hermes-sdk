@@ -4,7 +4,7 @@ on:
     workflow_dispatch:
         inputs:
             release:
-                description: Create or update the <revision>-minion.<n> release with the SDKs
+                description: Create or update the <version>-minion.<n> release with the SDKs
                 type: boolean
                 default: false
 
@@ -92,7 +92,8 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
               run: |
                   revision=$(tr -d '[:space:]' < REVISION)
-                  tag=$revision-minion.$(tr -d '[:space:]' < RELEASE)
+                  version=$(tr -d '[:space:]' < VERSION)
+                  tag=$version-minion.$(tr -d '[:space:]' < RELEASE)
 
                   cd out
                   sha256sum hermes-sdk-*.zip > SHA256SUMS
