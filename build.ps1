@@ -2,7 +2,7 @@
 Builds Hermes' hermesvm.dll with its JSI and Hermes headers for Windows.
 
 Usage: .\build.ps1 [sync|build|test|all] [target...]
-  sync   check out facebook/hermes at REVISION
+  sync   check out facebook/hermes at REVISION and apply patches/
   build  build hermesvm for each target, package it and write SHA256SUMS
   test   run the smoke test in test/ against each packaged target the host can run
   all    sync, build, then test (default)
@@ -34,6 +34,7 @@ $Work = [IO.Path]::GetFullPath($(if ($env:HERMES_SDK_WORK) { $env:HERMES_SDK_WOR
 $Out = [IO.Path]::GetFullPath($(if ($env:HERMES_SDK_OUT) { $env:HERMES_SDK_OUT } else { Join-Path $Root 'out' }))
 $Jobs = if ($env:JOBS) { $env:JOBS } else { [Environment]::ProcessorCount }
 $Hermes = Join-Path $Work 'hermes'
+$Patches = @(Get-ChildItem -Path (Join-Path $Root 'patches') -Filter '*.patch' | Sort-Object Name)
 $AllTargets = @('windows-x64', 'windows-arm64')
 # The oldest Windows Minion supports (10 2004). Hermes uses the system ICU from 10.0.15063 on.
 $WindowsVersion = '10.0.19041.0'
@@ -217,9 +218,14 @@ function Sync-Hermes {
             Invoke-Tool git @('-c', 'core.longpaths=true', 'fetch', '--depth', '1', 'origin', $Revision)
         }
 
-        # Restores pristine sources, so build always starts from the pinned revision.
+        # Restores pristine sources, so build always starts from the pinned revision and patches.
         Invoke-Tool git @('-c', 'core.longpaths=true', 'checkout', '-q', '--force', $Revision)
         Invoke-Tool git @('clean', '-q', '-fdx')
+
+        foreach ($patch in $Patches) {
+            Write-Step "Applying $($patch.Name)"
+            Invoke-Tool git @('apply', $patch.FullName)
+        }
     } finally {
         Pop-Location
     }
@@ -233,6 +239,13 @@ function Assert-Synced {
     $head = @(Get-ToolOutput git @('-C', $Hermes, 'rev-parse', 'HEAD'))[0].Trim()
 
     if ($head -ne $Revision) { throw "$Hermes is at $head, not $Revision; run .\build.ps1 sync." }
+
+    foreach ($patch in $Patches) {
+        Push-Location $Hermes
+        try { Invoke-Tool git @('apply', '--reverse', '--check', $patch.FullName) }
+        catch { throw "$Hermes does not have $($patch.Name); run .\build.ps1 sync." }
+        finally { Pop-Location }
+    }
 }
 
 function Get-BytecodeVersion {
@@ -309,20 +322,18 @@ function Build-Hermes([hashtable]$Info, [string[]]$BuildTargets) {
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL',
             # Hermes' bundled dependencies predate CMake 4's minimum policy version.
             '-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
-            # Always the Windows 10 ICU (icuuc.dll, icuin.dll), never an ICU found on the build machine.
+            # Always the ICU of Windows (icu.dll), never an ICU found on the build machine.
             '-DCMAKE_DISABLE_FIND_PACKAGE_ICU=ON',
             '-DHERMES_ENABLE_WIN10_ICU_FALLBACK=ON',
-            '-DHERMES_ENABLE_INTL=OFF',
+            '-DHERMES_ENABLE_INTL=ON',
+            # Compiles eval and new Function on a thread, not on an 8 MB stack that every
+            # runtime commits when it starts.
+            '-DHERMES_ALLOW_BOOST_CONTEXT=0',
             '-DHERMES_ENABLE_DEBUGGER=OFF',
             '-DHERMES_ENABLE_TEST_SUITE=OFF',
             '-DHERMES_BUILD_SHARED_JSI=OFF',
             '-DHERMES_MSVC_MP=OFF'
         )
-
-        if ($Info.Cpu -eq 'arm64') {
-            # Hermes' own Windows arm64 CI uses Windows fibers instead of the armasm sources.
-            $arguments += '-DBOOST_CONTEXT_IMPLEMENTATION=winfib'
-        }
 
         if ($hostTools) { $arguments += "-DIMPORT_HOST_COMPILERS=$(ConvertTo-CMakePath $hostTools)" }
 
@@ -384,7 +395,8 @@ function Write-MinionReadme([hashtable]$Info, [string]$Path) {
 # Minion Hermes SDK
 
 Hermes ``hermesvm.dll`` built from facebook/hermes@$Revision for $($Info.Name),
-with the JSI and Hermes headers a host needs to create a runtime.
+with the JSI and Hermes headers a host needs to create a runtime. It is a modified Hermes:
+the patches are in https://github.com/minion-js/hermes-sdk/tree/main/patches.
 
 Release: $Revision-minion.$MinionRelease
 
@@ -398,8 +410,8 @@ The runtime executes Hermes bytecode version $bytecode. Compile bundles with
 
 - CMake Release with clang-cl and MSVC link.exe, against the DLL C runtime (``/MD``).
 - $($script:Toolchain.Clang); MSVC $($script:Toolchain.Msvc); Windows SDK $($script:Toolchain.Sdk).
-- Uses the Windows 10 system ICU (``icuuc.dll``, ``icuin.dll``); runs on Windows 10 2004 and later.
-- ``Intl`` and the debugger (CDP, heap snapshots) are disabled.
+- ``Intl`` uses the ICU of Windows (``icu.dll``); runs on Windows 10 2004 and later.
+- The debugger (CDP, heap snapshots) is disabled.
 
 ## Use
 

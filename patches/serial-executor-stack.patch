@@ -1,0 +1,102 @@
+diff --git a/include/hermes/Support/SerialExecutor.h b/include/hermes/Support/SerialExecutor.h
+index 3de404f..8f2abfb 100644
+--- a/include/hermes/Support/SerialExecutor.h
++++ b/include/hermes/Support/SerialExecutor.h
+@@ -13,6 +13,7 @@
+ #include <atomic>
+ #include <cassert>
+ #include <chrono>
++#include <cstdint>
+ #include <condition_variable>
+ #include <deque>
+ #include <functional>
+@@ -58,7 +59,13 @@ class SerialExecutor {
+   } threadState_{ThreadState::Uninitialized};
+ 
+   /// The thread on which all work is done.
+-#if !defined(_WINDOWS) && !defined(__EMSCRIPTEN__)
++#if defined(_WINDOWS)
++  /// A handle. std::thread has no stack size.
++  uintptr_t thread_ = 0;
++
++  /// Waits for the thread to end and closes its handle.
++  void joinThread();
++#elif !defined(__EMSCRIPTEN__)
+   pthread_t tid_;
+ #else
+   std::thread workerThread_;
+@@ -104,6 +111,10 @@ class SerialExecutor {
+   /// Main function of the new thread.
+   static void *threadMain(void *p);
+ 
++#if defined(_WINDOWS)
++  static unsigned __stdcall threadEntry(void *p);
++#endif
++
+  public:
+   /// Idle timeout used when the caller does not pick one. Just a reasonably
+   /// large enough duration.
+diff --git a/lib/Support/SerialExecutor.cpp b/lib/Support/SerialExecutor.cpp
+index 5132823..5dae63e 100644
+--- a/lib/Support/SerialExecutor.cpp
++++ b/lib/Support/SerialExecutor.cpp
+@@ -10,8 +10,26 @@
+ 
+ #include "hermes/Support/SerialExecutor.h"
+ 
++#if defined(_WINDOWS)
++#include <process.h>
++#include <windows.h>
++#endif
++
+ namespace hermes {
+ 
++#if defined(_WINDOWS)
++void SerialExecutor::joinThread() {
++  WaitForSingleObject(reinterpret_cast<HANDLE>(thread_), INFINITE);
++  CloseHandle(reinterpret_cast<HANDLE>(thread_));
++  thread_ = 0;
++}
++
++unsigned __stdcall SerialExecutor::threadEntry(void *p) {
++  threadMain(p);
++  return 0;
++}
++#endif
++
+ SerialExecutor::~SerialExecutor() {
+   // Tell the worker thread to stop, then wait for it to do so.
+   ThreadState oldState;
+@@ -22,7 +40,9 @@ SerialExecutor::~SerialExecutor() {
+   }
+   // If there was a thread, join it.
+   if (oldState != ThreadState::Uninitialized) {
+-#if !defined(_WINDOWS) && !defined(__EMSCRIPTEN__)
++#if defined(_WINDOWS)
++    joinThread();
++#elif !defined(__EMSCRIPTEN__)
+     pthread_join(tid_, nullptr);
+ #else
+     workerThread_.join();
+@@ -52,7 +72,20 @@ void SerialExecutor::add(llvh::unique_function<void()> task) {
+       threadState_ != ThreadState::Terminating) {
+     assert(tasks_.empty() && "Exited thread should have drained tasks.");
+ 
+-#if !defined(_WINDOWS) && !defined(__EMSCRIPTEN__)
++#if defined(_WINDOWS)
++    // Ensure the old thread is completely dead.
++    if (threadState_ == ThreadState::TimedOut)
++      joinThread();
++    // The size is address space. Windows commits its pages as they are used.
++    thread_ = _beginthreadex(
++        nullptr,
++        static_cast<unsigned>(stackSize_),
++        threadEntry,
++        this,
++        STACK_SIZE_PARAM_IS_A_RESERVATION,
++        nullptr);
++    assert(thread_ && "Failed _beginthreadex");
++#elif !defined(__EMSCRIPTEN__)
+     pthread_attr_t attr;
+ 
+     // Ensure the old thread is completely dead. Note that we don't need to

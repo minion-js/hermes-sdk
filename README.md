@@ -8,6 +8,7 @@ bytecode as its Android host.
   (`fd22091391c38ea0111fdd45bd2693d2f50bfc6f`). It is the revision of
   `hermes-compiler@260318099.0.8` and `com.facebook.hermes:hermes-android:260318099.0.8`, which
   Minion pins. Both run Hermes bytecode (HBC) version 99.
+- Changes to Hermes: the patches in [`patches/`](patches), see [below](#patches).
 - Targets: `windows-x64` and `windows-arm64`, for Windows 10 2004 and later.
 - Releases: `<version>-minion.<n>`, where `<version>` is the `hermes-compiler` version in
   [`VERSION`](VERSION) and `<n>` is [`RELEASE`](RELEASE).
@@ -59,8 +60,8 @@ target_link_libraries(host PRIVATE hermesvm)
   host must use the release DLL runtime (`/MD`, not `/MDd`) even in its Debug build.
 - **Runtime files.** Ship `hermesvm.dll` next to the executable. It needs the Visual C++
   2015-2026 runtime (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) at least as new
-  as the MSVC version in `MINION.md`, and the Windows ICU (`icuuc.dll`, `icuin.dll`), which
-  Windows 10 1703 and later include.
+  as the MSVC version in `MINION.md`, and the ICU of Windows (`icu.dll`), which Windows 10 1903
+  and later include.
 - **Bytecode.** Compile bundles with `hermes-compiler@260318099.0.8`, as Minion's bundler does.
   `IHermesRootAPI::getBytecodeVersion()` returns the version the DLL runs. HBC files store theirs
   in the `uint32_t` after the 8-byte magic.
@@ -77,15 +78,38 @@ libraries on its command line but `lld-link` tries to open as a file.
 
 | Option | Value | Why |
 | --- | --- | --- |
-| `HERMES_ENABLE_INTL` | `OFF` | Hermes' ICU `Intl` needs ICU 65+ C++ APIs. The Windows ICU exports only the C API. `Intl` would mean bundling ICU and its data. |
-| ICU | Windows 10 system ICU | `CMAKE_SYSTEM_VERSION=10.0.19041.0` and `CMAKE_DISABLE_FIND_PACKAGE_ICU` make Hermes use `icuuc`/`icuin` from the Windows SDK, never an ICU found on the build machine. `String.prototype.normalize` and `localeCompare` use it. |
+| `HERMES_ENABLE_INTL` | `ON` | `patches/windows-intl.patch` fills `Intl` from the ICU of Windows. |
+| `HERMES_ALLOW_BOOST_CONTEXT` | `0` | Hermes compiles `eval` and `new Function` on a stack of 8 MB. Boost.Context's stack is committed when a runtime starts, which costs every runtime 8 MB of private memory. Without it Hermes compiles on a thread, whose stack `patches/serial-executor-stack.patch` reserves without committing it. A small `new Function` takes about 0.07 ms instead of 0.04 ms. |
+| ICU | The ICU of Windows | `CMAKE_SYSTEM_VERSION=10.0.19041.0` and `CMAKE_DISABLE_FIND_PACKAGE_ICU` make Hermes use `icu.dll` through the Windows SDK, never an ICU found on the build machine. `Intl`, `String.prototype.normalize` and `localeCompare` use it. |
 | `HERMES_ENABLE_DEBUGGER` | `OFF` | As in the Android release AAR. There is no CDP debugger and no heap snapshot support. The sampling profiler works. |
 | `HERMES_BUILD_SHARED_JSI` | `OFF` | JSI is linked into the DLL and compiled again by the host (see above). |
-| `BOOST_CONTEXT_IMPLEMENTATION` | `winfib` on arm64 | Hermes' own Windows arm64 CI uses Windows fibers instead of the armasm sources. x64 uses the default MASM `fcontext`. |
 | `CMAKE_<LANG>_FLAGS_RELEASE` | `/O2 /Ob2 /DNDEBUG -Wno-undef`, plus `/EHsc` for C++ | Hermes' Windows CI builds with MSVC. Hermes treats `clang-cl` as a GCC-compatible compiler, so (1) it turns on `-Werror=undef`, but `clang-cl` does not define `__GNUC__` and llvh tests it with `#if`; (2) it removes `/EHsc` and passes `-fexceptions`/`-fno-exceptions` and `-frtti`/`-fno-rtti`, which `clang-cl` ignores. The release flags come after Hermes' flags, so every C++ file is built with exceptions and RTTI on. Hermes code that does not throw is unaffected. |
 
-Unlike the Android AAR, these builds have no `Intl` and use the default 64-bit heap value
-encoding.
+Unlike the Android AAR, these builds use the default 64-bit heap value encoding.
+
+## Patches
+
+`build.ps1 sync` applies every file in [`patches/`](patches) to the Hermes checkout, in the order
+of the names. The patches have the license of Hermes.
+
+**`serial-executor-stack.patch`** gives the thread that compiles `eval` and `new Function` the
+stack size that Hermes asks for. Hermes does this on other platforms only; on Windows the thread
+had the stack size of the executable.
+
+**`windows-intl.patch`** adds `Intl` on Windows. Hermes' ICU `Intl` is written for the C++ API of
+ICU, and `icu.dll` exports the C API only. The patch adds a back end for that C API
+(`lib/Platform/Intl/PlatformIntlWindows.cpp`) with the language data of Windows, so no ICU has to
+be shipped. It calls no function that is newer than Windows 10 2004.
+
+- `Intl.DateTimeFormat`, `Intl.NumberFormat`, `Intl.Collator`, `Intl.getCanonicalLocales` and the
+  `toLocaleString`, `toLocaleUpperCase`, `toLocaleLowerCase` and `localeCompare` methods, with
+  their `locales` and `options`. Hermes has no other `Intl` constructors, such as `PluralRules`.
+- Without a locale, texts follow the regional format of the user in the settings of Windows, with
+  its clock and calendar.
+- The texts come from the ICU of the Windows version, so they can differ in details from a newer
+  ICU, for example that of Node.js.
+- Equal date formats of a thread share one ICU format, which takes about 60 KB.
+- A language tag with a variant of four characters, such as `de-1996`, is valid. Hermes rejected it.
 
 ## Building
 
@@ -103,7 +127,7 @@ Requirements:
 If a component is missing, the script prints the `setup.exe modify` command that adds it.
 
 ```powershell
-.\build.ps1 sync                  # facebook/hermes at REVISION
+.\build.ps1 sync                  # facebook/hermes at REVISION, with the patches
 .\build.ps1 build                 # both targets, zips and SHA256SUMS in out/
 .\build.ps1 build windows-x64     # one target
 .\build.ps1 test windows-x64      # smoke test a packaged target
@@ -130,7 +154,7 @@ runtimes with Minion's `RuntimeConfig` and runs [`smoke.js`](test/smoke.js) twic
 and as bytecode from the `hermes-compiler` pinned in [`test/package.json`](test/package.json),
 compiled with Minion's bundler flags. Both runs must produce the same result. The test also checks
 a `jsi::JSError` across the DLL boundary, host functions, microtasks, garbage collection and the
-sampling profiler.
+sampling profiler. The checks of `Intl` use texts that do not change between versions of ICU.
 
 A bytecode version mismatch exits with code 2 and names both versions:
 
@@ -154,7 +178,10 @@ publish the zips and a `SHA256SUMS` file under `<version>-minion.<n>`.
    release, set `VERSION` to that release's version and reset `RELEASE` to `1`.
 2. Update `hermes-compiler` in `test/package.json` and run `npm install --package-lock-only` in
    `test/`.
-3. Run `.\build.ps1 all`. Bump `RELEASE` for every new release on the same revision.
+3. Run `.\build.ps1 all`. If a patch no longer applies, port it to the new revision and replace the
+   file with the output of `git diff`.
+
+Bump `RELEASE` for every new release on the same revision.
 
 ## License
 

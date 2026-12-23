@@ -5,7 +5,8 @@ licensed under the MIT License (see LICENSE).
 
 Every SDK built here (hermesvm.dll, hermesvm.lib, the JSI and Hermes headers,
 jsi.cpp and the release zips) is Hermes code from https://github.com/facebook/hermes
-at the revision in REVISION, distributed under the Hermes MIT license:
+at the revision in REVISION, modified by the patches in patches/. Hermes and the
+patches are distributed under the Hermes MIT license:
 
   Copyright (c) Meta Platforms, Inc. and affiliates.
 

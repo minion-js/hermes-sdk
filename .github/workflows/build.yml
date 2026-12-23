@@ -105,5 +105,5 @@ jobs:
                       gh release create "$tag" hermes-sdk-*.zip SHA256SUMS \
                           --target "$GITHUB_SHA" \
                           --title "$tag" \
-                          --notes "Hermes hermesvm.dll and JSI headers for Windows x64 and arm64, built from facebook/hermes@$revision."
+                          --notes "Hermes hermesvm.dll and JSI headers for Windows x64 and arm64, built from facebook/hermes@$revision with the patches in patches/."
                   fi

@@ -1,0 +1,1535 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8ea20b4..366c6a4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -676,6 +676,10 @@ if (NOT ICU_FOUND AND HERMES_ENABLE_WIN10_ICU_FALLBACK AND
+   set(ICU_LIBRARIES
+     icuuc icuin
+   )
++  if (HERMES_ENABLE_INTL)
++    # Only icu.dll, since Windows 10 v1903, has the number formatter.
++    set(ICU_LIBRARIES icu)
++  endif()
+   include_directories(${ICU_INCLUDE_DIRS})
+   message("Using Windows 10 built-in ICU")
+ endif()
+diff --git a/include/hermes/Platform/Unicode/icu.h b/include/hermes/Platform/Unicode/icu.h
+index b1f54f6..9727c36 100644
+--- a/include/hermes/Platform/Unicode/icu.h
++++ b/include/hermes/Platform/Unicode/icu.h
+@@ -22,6 +22,10 @@
+ #include "unicode/uniset.h"
+ #include "unicode/unorm2.h"
+ #include "unicode/ustring.h"
++#elif defined(USE_WIN10_ICU) && defined(HERMES_ENABLE_INTL)
++/// The header of the Windows SDK. external/icu_decls is older than the number
++/// formatter that Intl needs.
++#include <icu.h>
+ #elif defined(USE_WIN10_ICU)
+ #define U_DISABLE_RENAMING 1
+ #define U_SHOW_CPLUSPLUS_API 0
+diff --git a/lib/Platform/Intl/BCP47Parser.cpp b/lib/Platform/Intl/BCP47Parser.cpp
+index ca7bb22..2868387 100644
+--- a/lib/Platform/Intl/BCP47Parser.cpp
++++ b/lib/Platform/Intl/BCP47Parser.cpp
+@@ -46,7 +46,8 @@ bool isUnicodeRegionSubtag(const std::u16string &subtag) {
+ bool isUnicodeVariantSubtag(const std::u16string &subtag) {
+   // = (alphanum{5,8} | digit alphanum{3});
+   return isCharType(subtag, 5, 8, &isASCIILetterOrDigit) ||
+-      isCharType(subtag, 3, 3, &isASCIILetterOrDigit);
++      (isCharType(subtag, 4, 4, &isASCIILetterOrDigit) &&
++       isASCIIDigit(subtag.front()));
+ }
+ bool isUnicodeExtensionAttribute(const std::u16string &subtag) {
+   // = alphanum{3,8};
+diff --git a/lib/Platform/Intl/CMakeLists.txt b/lib/Platform/Intl/CMakeLists.txt
+index 0503bc1..01320a4 100644
+--- a/lib/Platform/Intl/CMakeLists.txt
++++ b/lib/Platform/Intl/CMakeLists.txt
+@@ -21,8 +21,13 @@ if(HERMES_ENABLE_INTL)
+     set_target_properties(hermesPlatformIntl_obj PROPERTIES UNITY_BUILD false)
+     target_compile_options(hermesPlatformIntl_obj PRIVATE -fobjc-arc)
+   else()
++    if(WIN32)
++      set(PLATFORM_INTL_SOURCE PlatformIntlWindows.cpp)
++    else()
++      set(PLATFORM_INTL_SOURCE PlatformIntlICU.cpp)
++    endif()
+     add_hermes_library(hermesPlatformIntl
+-        PlatformIntlICU.cpp
++        ${PLATFORM_INTL_SOURCE}
+         PlatformIntlShared.cpp
+         impl_icu/Collator.cpp
+         impl_icu/IntlUtils.cpp
+@@ -35,5 +40,10 @@ if(HERMES_ENABLE_INTL)
+         hermesPublic
+     )
+     hermes_link_icu(hermesPlatformIntl)
++    if(WIN32)
++      # Windows 10 2004 (NTDDI_WIN10_VB): icu.h hides every function that is newer.
++      target_compile_definitions(hermesPlatformIntl_obj PRIVATE
++          _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000008)
++    endif()
+   endif()
+ endif()
+diff --git a/lib/Platform/Intl/PlatformIntlWindows.cpp b/lib/Platform/Intl/PlatformIntlWindows.cpp
+new file mode 100644
+index 0000000..5e67d79
+--- /dev/null
++++ b/lib/Platform/Intl/PlatformIntlWindows.cpp
+@@ -0,0 +1,1307 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ *
++ * This source code is licensed under the MIT license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++
++// Intl on the ICU that Windows brings. icu.dll exports the C API only, so this
++// file uses no ICU class, and no function newer than Windows 10 2004.
++
++#include "hermes/Platform/Intl/BCP47Parser.h"
++#include "hermes/Platform/Intl/PlatformIntl.h"
++#include "hermes/Platform/Intl/PlatformIntlShared.h"
++#include "hermes/Platform/Unicode/icu.h"
++#include "impl_icu/Collator.h"
++#include "impl_icu/IntlUtils.h"
++#include "impl_icu/LocaleBCP47Object.h"
++#include "impl_icu/LocaleConverter.h"
++#include "impl_icu/LocaleResolver.h"
++#include "impl_icu/OptionHelpers.h"
++
++#include <algorithm>
++#include <cmath>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <tuple>
++
++namespace hermes {
++namespace platform_intl {
++namespace {
++
++using impl_icu::LocaleBCP47Object;
++using OptionalString = std::optional<std::u16string>;
++using Parts = std::vector<Part>;
++
++template <auto Close>
++struct Closer {
++  template <typename T>
++  void operator()(T *object) const {
++    Close(object);
++  }
++};
++
++template <typename T, auto Close>
++using IcuPtr = std::unique_ptr<T, Closer<Close>>;
++
++using DateFormatPtr = IcuPtr<UDateFormat, udat_close>;
++using CalendarPtr = IcuPtr<UCalendar, ucal_close>;
++using PatternGeneratorPtr = IcuPtr<UDateTimePatternGenerator, udatpg_close>;
++using EnumerationPtr = IcuPtr<UEnumeration, uenum_close>;
++using FieldsPtr = IcuPtr<UFieldPositionIterator, ufieldpositer_close>;
++using NumberFormatterPtr = IcuPtr<UNumberFormatter, unumf_close>;
++using FormattedNumberPtr = IcuPtr<UFormattedNumber, unumf_closeResult>;
++using NumberingSystemPtr = IcuPtr<UNumberingSystem, unumsys_close>;
++
++/// Returns the text that \p write puts into a buffer. \p write is called again
++/// with a larger buffer if the first one is too small.
++template <typename Write>
++std::u16string readText(const Write &write) {
++  std::u16string text(64, u'\0');
++  UErrorCode status = U_ZERO_ERROR;
++  int32_t length = write(text.data(), text.size(), &status);
++  if (status == U_BUFFER_OVERFLOW_ERROR) {
++    status = U_ZERO_ERROR;
++    text.resize(length);
++    length = write(text.data(), text.size(), &status);
++  }
++  text.resize(U_SUCCESS(status) ? length : 0);
++  return text;
++}
++
++bool equalsIgnoringCase(std::u16string_view left, std::u16string_view right) {
++  return left.size() == right.size() &&
++      toASCIIUppercase(left) == toASCIIUppercase(right);
++}
++
++std::u16string toASCIILowercase(std::u16string_view text) {
++  return impl_icu::toUTF16ASCII(
++      impl_icu::toLowerASCII(impl_icu::toUTF8ASCII(text)));
++}
++
++/// Reads the string option \p name into \p value, which keeps its value if the
++/// option is not given.
++vm::ExecutionStatus readOption(
++    vm::Runtime &runtime,
++    const Options &options,
++    const char16_t *name,
++    llvh::ArrayRef<const char16_t *> validValues,
++    OptionalString &value) {
++  auto result = impl_icu::getStringOption(
++      runtime, options, name, validValues, std::nullopt);
++  if (LLVM_UNLIKELY(result == vm::ExecutionStatus::EXCEPTION))
++    return vm::ExecutionStatus::EXCEPTION;
++  if (result->has_value())
++    value = **result;
++  return vm::ExecutionStatus::RETURNED;
++}
++
++/// Reads an option that has to be a "type" of a Unicode locale extension.
++vm::ExecutionStatus readExtensionOption(
++    vm::Runtime &runtime,
++    const Options &options,
++    const char16_t *name,
++    const char16_t *key,
++    Options &requested) {
++  OptionalString value;
++  if (readOption(runtime, options, name, {}, value) ==
++      vm::ExecutionStatus::EXCEPTION)
++    return vm::ExecutionStatus::EXCEPTION;
++  if (!value)
++    return vm::ExecutionStatus::RETURNED;
++  if (!isUnicodeExtensionType(*value))
++    return runtime.raiseRangeError(
++        vm::TwineChar16("Invalid ") + vm::TwineChar16(name) + " : " +
++        vm::TwineChar16(value->c_str()));
++  requested.emplace(key, toASCIILowercase(*value));
++  return vm::ExecutionStatus::RETURNED;
++}
++
++vm::ExecutionStatus readLocaleMatcher(
++    vm::Runtime &runtime,
++    const Options &options,
++    Options &requested) {
++  OptionalString matcher = u"best fit";
++  if (readOption(
++          runtime,
++          options,
++          u"localeMatcher",
++          {u"lookup", u"best fit"},
++          matcher) == vm::ExecutionStatus::EXCEPTION)
++    return vm::ExecutionStatus::EXCEPTION;
++  requested.emplace(u"localeMatcher", *matcher);
++  return vm::ExecutionStatus::RETURNED;
++}
++
++bool isCalendar(std::u16string_view type) {
++  UErrorCode status = U_ZERO_ERROR;
++  EnumerationPtr calendars{
++      ucal_getKeywordValuesForLocale("calendar", "", false, &status)};
++  if (U_FAILURE(status))
++    return false;
++  std::string wanted = impl_icu::toUTF8ASCII(type);
++  while (const char *name = uenum_next(calendars.get(), nullptr, &status)) {
++    const char *calendar = uloc_toUnicodeLocaleType("calendar", name);
++    if (calendar && wanted == calendar)
++      return true;
++  }
++  return false;
++}
++
++/// ICU cannot format with the systems that are algorithms, such as "roman", and
++/// neither does ECMA-402 have them.
++bool isNumberingSystem(std::u16string_view type) {
++  UErrorCode status = U_ZERO_ERROR;
++  NumberingSystemPtr system{
++      unumsys_openByName(impl_icu::toUTF8ASCII(type).c_str(), &status)};
++  return U_SUCCESS(status) && !unumsys_isAlgorithmic(system.get());
++}
++
++bool isExtensionTypeSupported(
++    std::u16string_view key,
++    std::u16string_view type,
++    const LocaleBCP47Object &) {
++  if (key == u"ca")
++    return isCalendar(type);
++  if (key == u"nu")
++    return isNumberingSystem(type);
++  return type == u"h11" || type == u"h12" || type == u"h23" || type == u"h24";
++}
++
++/// Adds the calendar and the clock that the user has chosen in Windows, for a
++/// format without a locale of its own.
++void addUserSettings(Options &requested, bool hasHour12) {
++  auto locale = LocaleBCP47Object::forLanguageTag(impl_icu::toUTF16ASCII(
++      impl_icu::convertICUtoBCP47Locale(uloc_getDefault())));
++  if (!locale)
++    return;
++  for (const auto &[key, type] : locale->getExtensionMap())
++    if (key == u"ca" || (key == u"hc" && !hasHour12))
++      requested.emplace(key, type);
++}
++
++OptionalString findExtension(const Options &resolved, const char16_t *key) {
++  auto it = resolved.find(key);
++  return it == resolved.end() ? std::nullopt
++                              : OptionalString(it->second.getString());
++}
++
++/// The name that ICU has for \p locale with the calendar and the numbering
++/// system that were chosen by an option.
++std::string toIcuLocale(
++    LocaleBCP47Object locale,
++    const OptionalString &calendar,
++    const OptionalString &numberingSystem) {
++  std::map<std::u16string, std::u16string> extensions;
++  if (calendar)
++    extensions.emplace(u"ca", *calendar);
++  if (numberingSystem)
++    extensions.emplace(u"nu", *numberingSystem);
++  locale.updateExtensionMap(extensions);
++  return impl_icu::convertBCP47toICULocale(locale.getCanonicalizedLocaleId());
++}
++
++std::u16string getNumberingSystem(const std::string &icuLocale) {
++  UErrorCode status = U_ZERO_ERROR;
++  NumberingSystemPtr system{unumsys_open(icuLocale.c_str(), &status)};
++  return U_SUCCESS(status)
++      ? impl_icu::toUTF16ASCII(unumsys_getName(system.get()))
++      : u"latn";
++}
++
++std::u16string canonicalizeTimeZone(std::u16string zone) {
++  // https://tc39.es/ecma402/#sec-canonicalizetimezonename
++  if (zone == u"Etc/UTC" || zone == u"Etc/GMT" || zone == u"GMT")
++    return u"UTC";
++  return zone;
++}
++
++/// Returns the time zone that ICU has under \p name in any case.
++OptionalString findTimeZone(std::u16string_view name) {
++  UErrorCode status = U_ZERO_ERROR;
++  EnumerationPtr zones{ucal_openTimeZones(&status)};
++  if (U_FAILURE(status))
++    return std::nullopt;
++  int32_t length = 0;
++  while (const UChar *zone = uenum_unext(zones.get(), &length, &status)) {
++    std::u16string_view candidate(zone, length);
++    if (equalsIgnoringCase(candidate, name))
++      return canonicalizeTimeZone(std::u16string(candidate));
++  }
++  return std::nullopt;
++}
++
++/// The letters of a date pattern that stand for the value of an option.
++struct FieldValue {
++  const char16_t *value;
++  std::u16string_view letters;
++};
++
++struct DateField {
++  const char16_t *name;
++  llvh::ArrayRef<FieldValue> values;
++};
++
++constexpr FieldValue kWeekday[] = {
++    {u"narrow", u"EEEEE"},
++    {u"short", u"EEE"},
++    {u"long", u"EEEE"}};
++constexpr FieldValue kEra[] = {
++    {u"narrow", u"GGGGG"},
++    {u"short", u"G"},
++    {u"long", u"GGGG"}};
++constexpr FieldValue kYear[] = {{u"2-digit", u"yy"}, {u"numeric", u"y"}};
++constexpr FieldValue kMonth[] = {
++    {u"2-digit", u"MM"},
++    {u"numeric", u"M"},
++    {u"narrow", u"MMMMM"},
++    {u"short", u"MMM"},
++    {u"long", u"MMMM"}};
++constexpr FieldValue kDay[] = {{u"2-digit", u"dd"}, {u"numeric", u"d"}};
++constexpr FieldValue kDayPeriod[] = {
++    {u"narrow", u"BBBBB"},
++    {u"short", u"B"},
++    {u"long", u"BBBB"}};
++constexpr FieldValue kHour[] = {{u"2-digit", u"jj"}, {u"numeric", u"j"}};
++constexpr FieldValue kMinute[] = {{u"2-digit", u"mm"}, {u"numeric", u"m"}};
++constexpr FieldValue kSecond[] = {{u"2-digit", u"ss"}, {u"numeric", u"s"}};
++constexpr FieldValue kTimeZoneName[] = {
++    {u"short", u"z"},
++    {u"long", u"zzzz"},
++    {u"shortOffset", u"O"},
++    {u"longOffset", u"OOOO"},
++    {u"shortGeneric", u"v"},
++    {u"longGeneric", u"vvvv"}};
++
++const DateField kDateFields[] = {
++    {u"weekday", kWeekday},
++    {u"era", kEra},
++    {u"year", kYear},
++    {u"month", kMonth},
++    {u"day", kDay},
++    {u"dayPeriod", kDayPeriod},
++    {u"hour", kHour},
++    {u"minute", kMinute},
++    {u"second", kSecond},
++    {u"timeZoneName", kTimeZoneName}};
++
++/// Calls \p visit with each run of equal letters of \p pattern outside quotes,
++/// which it may change in place.
++template <typename Visit>
++void forEachRun(std::u16string &pattern, const Visit &visit) {
++  bool isQuoted = false;
++  for (size_t i = 0; i < pattern.size();) {
++    char16_t letter = pattern[i];
++    size_t end = i + 1;
++    if (letter == u'\'') {
++      isQuoted = !isQuoted;
++    } else if (!isQuoted) {
++      while (end < pattern.size() && pattern[end] == letter)
++        ++end;
++      visit(letter, pattern.data() + i, end - i);
++    }
++    i = end;
++  }
++}
++
++bool isHourLetter(char16_t letter) {
++  return letter == u'h' || letter == u'H' || letter == u'k' || letter == u'K';
++}
++
++char16_t toHourLetter(std::u16string_view hourCycle) {
++  if (hourCycle == u"h11")
++    return u'K';
++  if (hourCycle == u"h12")
++    return u'h';
++  return hourCycle == u"h23" ? u'H' : u'k';
++}
++
++/// Returns the hour cycle of the hours in \p pattern, if it has any.
++OptionalString findHourCycle(std::u16string pattern) {
++  OptionalString hourCycle;
++  forEachRun(pattern, [&](char16_t letter, char16_t *, size_t) {
++    if (letter == u'K')
++      hourCycle = u"h11";
++    else if (letter == u'h')
++      hourCycle = u"h12";
++    else if (letter == u'H')
++      hourCycle = u"h23";
++    else if (letter == u'k')
++      hourCycle = u"h24";
++  });
++  return hourCycle;
++}
++
++void replaceHours(std::u16string &pattern, char16_t hourLetter) {
++  forEachRun(pattern, [&](char16_t letter, char16_t *run, size_t length) {
++    if (isHourLetter(letter))
++      std::fill_n(run, length, hourLetter);
++  });
++}
++
++/// Returns the letters of kDateFields for a run of \p length letters, which are
++/// others where a name stands alone, or empty for a run that is no option.
++std::u16string toFieldLetters(char16_t letter, size_t length) {
++  if (isHourLetter(letter))
++    return std::u16string(std::min<size_t>(length, 2), u'j');
++  switch (letter) {
++    case u'L':
++      return std::u16string(length, u'M');
++    case u'E':
++    case u'c':
++      return std::u16string(std::max<size_t>(length, 3), u'E');
++    case u'y':
++      return std::u16string(length == 2 ? 2 : 1, u'y');
++    case u'G':
++    case u'B':
++    case u'z':
++      return std::u16string(length < 4 ? 1 : length, letter);
++    default:
++      return std::u16string(length, letter);
++  }
++}
++
++/// UDAT_RELATED_YEAR_FIELD, which the header of the Windows SDK does not name.
++constexpr int32_t kRelatedYearField = 34;
++
++const char16_t *toDatePartType(int32_t field) {
++  switch (field) {
++    case UDAT_ERA_FIELD:
++      return u"era";
++    case UDAT_YEAR_FIELD:
++    case UDAT_EXTENDED_YEAR_FIELD:
++      return u"year";
++    case UDAT_YEAR_NAME_FIELD:
++      return u"yearName";
++    case kRelatedYearField:
++      return u"relatedYear";
++    case UDAT_MONTH_FIELD:
++    case UDAT_STANDALONE_MONTH_FIELD:
++      return u"month";
++    case UDAT_DATE_FIELD:
++      return u"day";
++    case UDAT_DAY_OF_WEEK_FIELD:
++    case UDAT_DOW_LOCAL_FIELD:
++    case UDAT_STANDALONE_DAY_FIELD:
++      return u"weekday";
++    case UDAT_AM_PM_FIELD:
++    case UDAT_AM_PM_MIDNIGHT_NOON_FIELD:
++    case UDAT_FLEXIBLE_DAY_PERIOD_FIELD:
++      return u"dayPeriod";
++    case UDAT_HOUR_OF_DAY1_FIELD:
++    case UDAT_HOUR_OF_DAY0_FIELD:
++    case UDAT_HOUR1_FIELD:
++    case UDAT_HOUR0_FIELD:
++      return u"hour";
++    case UDAT_MINUTE_FIELD:
++      return u"minute";
++    case UDAT_SECOND_FIELD:
++      return u"second";
++    case UDAT_FRACTIONAL_SECOND_FIELD:
++      return u"fractionalSecond";
++    case UDAT_TIMEZONE_FIELD:
++    case UDAT_TIMEZONE_GENERIC_FIELD:
++    case UDAT_TIMEZONE_LOCALIZED_GMT_OFFSET_FIELD:
++      return u"timeZoneName";
++    default:
++      return u"literal";
++  }
++}
++
++void addPart(Parts &parts, const char16_t *type, std::u16string_view value) {
++  if (value.empty())
++    return;
++  Part part;
++  part.emplace(u"type", type);
++  part.emplace(u"value", value);
++  parts.push_back(std::move(part));
++}
++
++/// Finds the pattern of a locale for a skeleton. To open the generator is by
++/// far the most expensive step of a date format, and a view opens many formats
++/// in a row for one locale, so the last one stays.
++class PatternGenerator {
++ public:
++  explicit PatternGenerator(const std::string &icuLocale) {
++    if (generator_ && icuLocale == locale_)
++      return;
++    UErrorCode status = U_ZERO_ERROR;
++    generator_.reset(udatpg_open(icuLocale.c_str(), &status));
++    locale_ = icuLocale;
++  }
++
++  std::u16string getPattern(std::u16string_view skeleton) const {
++    return readText([&](UChar *text, int32_t size, UErrorCode *status) {
++      return udatpg_getBestPatternWithOptions(
++          generator_.get(),
++          skeleton.data(),
++          skeleton.size(),
++          UDATPG_MATCH_HOUR_FIELD_LENGTH,
++          text,
++          size,
++          status);
++    });
++  }
++
++  std::u16string getSkeleton(const std::u16string &pattern) const {
++    return readText([&](UChar *text, int32_t size, UErrorCode *status) {
++      return udatpg_getSkeleton(
++          nullptr, pattern.data(), pattern.size(), text, size, status);
++    });
++  }
++
++ private:
++  static thread_local PatternGeneratorPtr generator_;
++  static thread_local std::string locale_;
++};
++
++thread_local PatternGeneratorPtr PatternGenerator::generator_;
++thread_local std::string PatternGenerator::locale_;
++
++UDateFormatStyle toDateFormatStyle(const OptionalString &style) {
++  if (!style)
++    return UDAT_NONE;
++  if (*style == u"full")
++    return UDAT_FULL;
++  if (*style == u"long")
++    return UDAT_LONG;
++  return *style == u"medium" ? UDAT_MEDIUM : UDAT_SHORT;
++}
++
++DateFormatPtr openDateFormat(
++    const std::string &icuLocale,
++    const std::u16string &timeZone,
++    UDateFormatStyle timeStyle,
++    UDateFormatStyle dateStyle,
++    const std::u16string &pattern) {
++  UErrorCode status = U_ZERO_ERROR;
++  return DateFormatPtr{udat_open(
++      timeStyle,
++      dateStyle,
++      icuLocale.c_str(),
++      timeZone.data(),
++      timeZone.size(),
++      pattern.data(),
++      pattern.size(),
++      &status)};
++}
++
++/// Returns the date format of ICU for \p pattern, or null if there is none. It
++/// takes about 60 KB that the garbage collector does not see, and programs open
++/// a format for each row of a list, so equal formats of a thread share it.
++std::shared_ptr<UDateFormat> shareDateFormat(
++    const std::string &icuLocale,
++    const std::u16string &timeZone,
++    const std::u16string &pattern) {
++  static thread_local std::map<
++      std::tuple<std::string, std::u16string, std::u16string>,
++      std::weak_ptr<UDateFormat>>
++      formats;
++  std::weak_ptr<UDateFormat> &known = formats[{icuLocale, timeZone, pattern}];
++  if (auto format = known.lock())
++    return format;
++
++  std::shared_ptr<UDateFormat> format =
++      openDateFormat(icuLocale, timeZone, UDAT_PATTERN, UDAT_PATTERN, pattern);
++  if (!format)
++    return nullptr;
++  UErrorCode status = U_ZERO_ERROR;
++  CalendarPtr calendar{ucal_clone(udat_getCalendar(format.get()), &status)};
++  if (std::string_view(ucal_getType(calendar.get(), &status)) == "gregorian") {
++    // ECMAScript has no Julian calendar before the year 1582.
++    ucal_setGregorianChange(calendar.get(), -8.64e15, &status);
++    udat_setCalendar(format.get(), calendar.get());
++  }
++  known = format;
++  return format;
++}
++
++struct DateTimeFormatWindows : DateTimeFormat {
++  vm::ExecutionStatus initialize(
++      vm::Runtime &runtime,
++      const std::vector<std::u16string> &locales,
++      const Options &inputOptions);
++
++  std::u16string formatDate(double time, UFieldPositionIterator *fields) const {
++    std::u16string text =
++        readText([&](UChar *text, int32_t size, UErrorCode *status) {
++          return udat_formatForFields(
++              format_.get(), time, text, size, fields, status);
++        });
++    // Engines on the web keep the plain space before AM and PM, for which CLDR
++    // 42 has a narrow one, because programs read these texts.
++    std::replace(text.begin(), text.end(), u'\u202f', u' ');
++    return text;
++  }
++
++  std::shared_ptr<UDateFormat> format_;
++  Options resolved_;
++};
++
++/// https://402.ecma-international.org/8.0/#sec-initializedatetimeformat
++vm::ExecutionStatus DateTimeFormatWindows::initialize(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &inputOptions) {
++  constexpr auto EXCEPTION = vm::ExecutionStatus::EXCEPTION;
++
++  auto requestedLocales =
++      LocaleBCP47Object::canonicalizeLocaleList(runtime, locales);
++  if (LLVM_UNLIKELY(requestedLocales == EXCEPTION))
++    return EXCEPTION;
++  auto options = toDateTimeOptions(runtime, inputOptions, u"any", u"date");
++  if (LLVM_UNLIKELY(options == EXCEPTION))
++    return EXCEPTION;
++
++  Options requested;
++  if (readLocaleMatcher(runtime, *options, requested) == EXCEPTION ||
++      readExtensionOption(runtime, *options, u"calendar", u"ca", requested) ==
++          EXCEPTION ||
++      readExtensionOption(
++          runtime, *options, u"numberingSystem", u"nu", requested) == EXCEPTION)
++    return EXCEPTION;
++
++  auto hour12 = impl_icu::getBoolOption(*options, u"hour12", std::nullopt);
++  OptionalString hourCycle;
++  if (readOption(
++          runtime,
++          *options,
++          u"hourCycle",
++          {u"h11", u"h12", u"h23", u"h24"},
++          hourCycle) == EXCEPTION)
++    return EXCEPTION;
++  if (hourCycle && !hour12)
++    requested.emplace(u"hc", *hourCycle);
++  if (requestedLocales->empty())
++    addUserSettings(requested, hour12.has_value());
++
++  // hour12 comes before every hour cycle, also the one of the locale.
++  static constexpr std::u16string_view kKeys[] = {u"ca", u"nu", u"hc"};
++  auto result = impl_icu::resolveLocale(
++      *requestedLocales,
++      requested,
++      llvh::makeArrayRef(kKeys).drop_back(hour12 ? 1 : 0),
++      isExtensionTypeSupported);
++  const std::string icuLocale = toIcuLocale(
++      result.localeBcp47Object,
++      findExtension(result.resolvedOpts, u"ca"),
++      findExtension(result.resolvedOpts, u"nu"));
++  hourCycle = findExtension(result.resolvedOpts, u"hc");
++
++  OptionalString zoneName;
++  if (readOption(runtime, *options, u"timeZone", {}, zoneName) == EXCEPTION)
++    return EXCEPTION;
++  std::u16string timeZone;
++  if (zoneName) {
++    auto zone = findTimeZone(*zoneName);
++    if (!zone)
++      return runtime.raiseRangeError(
++          vm::TwineChar16("Invalid time zone specified: ") +
++          vm::TwineChar16(zoneName->c_str()));
++    timeZone = *zone;
++  } else {
++    timeZone = canonicalizeTimeZone(
++        readText([](UChar *text, int32_t size, UErrorCode *status) {
++          return ucal_getDefaultTimeZone(text, size, status);
++        }));
++  }
++
++  // The letters of each field that was asked for.
++  std::u16string skeleton;
++  std::u16string dayPeriod;
++  bool hasHour = false;
++  for (const DateField &field : kDateFields) {
++    llvh::SmallVector<const char16_t *, 6> values;
++    for (const FieldValue &value : field.values)
++      values.push_back(value.value);
++    OptionalString chosen;
++    if (readOption(runtime, *options, field.name, values, chosen) == EXCEPTION)
++      return EXCEPTION;
++    if (!chosen)
++      continue;
++    auto letters = llvh::find_if(field.values, [&](const FieldValue &value) {
++                     return *chosen == value.value;
++                   })->letters;
++    if (field.values.data() == kDayPeriod)
++      dayPeriod = letters;
++    else
++      skeleton += letters;
++    hasHour |= field.values.data() == kHour;
++  }
++
++  auto fraction = impl_icu::getNumberOption(
++      runtime, *options, u"fractionalSecondDigits", 1, 3, std::nullopt);
++  if (LLVM_UNLIKELY(fraction == EXCEPTION))
++    return EXCEPTION;
++  if (fraction->has_value())
++    skeleton.append(static_cast<size_t>(**fraction), u'S');
++
++  OptionalString formatMatcher, dateStyle, timeStyle;
++  static constexpr const char16_t *kStyles[] = {
++      u"full", u"long", u"medium", u"short"};
++  if (readOption(
++          runtime,
++          *options,
++          u"formatMatcher",
++          {u"basic", u"best fit"},
++          formatMatcher) == EXCEPTION ||
++      readOption(runtime, *options, u"dateStyle", kStyles, dateStyle) ==
++          EXCEPTION ||
++      readOption(runtime, *options, u"timeStyle", kStyles, timeStyle) ==
++          EXCEPTION)
++    return EXCEPTION;
++
++  PatternGenerator generator(icuLocale);
++  const std::u16string defaultHourCycle =
++      findHourCycle(generator.getPattern(u"j")).value_or(u"h23");
++  if (hour12) {
++    hourCycle = *hour12 ? u"h12" : u"h23";
++  }
++  const std::u16string chosenHourCycle = hourCycle.value_or(defaultHourCycle);
++  const char16_t hourLetter = toHourLetter(chosenHourCycle);
++  const bool hasPeriod = chosenHourCycle == u"h11" || chosenHourCycle == u"h12";
++  const char16_t skeletonHour = hasPeriod ? u'h' : u'H';
++
++  std::u16string pattern;
++  const bool hasStyle = dateStyle || timeStyle;
++  if (hasStyle) {
++    auto styled = openDateFormat(
++        icuLocale,
++        timeZone,
++        toDateFormatStyle(timeStyle),
++        toDateFormatStyle(dateStyle),
++        {});
++    pattern = readText([&](UChar *text, int32_t size, UErrorCode *status) {
++      return udat_toPattern(styled.get(), false, text, size, status);
++    });
++    auto styleHourCycle = findHourCycle(pattern);
++    if (hourCycle && styleHourCycle && *styleHourCycle != *hourCycle) {
++      skeleton = generator.getSkeleton(pattern);
++      skeleton.erase(
++          std::remove(skeleton.begin(), skeleton.end(), u'a'), skeleton.end());
++      replaceHours(skeleton, skeletonHour);
++      pattern = generator.getPattern(skeleton);
++      replaceHours(pattern, hourLetter);
++    }
++  } else {
++    if (!hasHour || hasPeriod)
++      skeleton += dayPeriod;
++    std::replace(skeleton.begin(), skeleton.end(), u'j', skeletonHour);
++    pattern = generator.getPattern(skeleton);
++    replaceHours(pattern, hourLetter);
++  }
++  format_ = shareDateFormat(icuLocale, timeZone, pattern);
++  if (LLVM_UNLIKELY(!format_))
++    return runtime.raiseRangeError("Invalid options for Intl.DateTimeFormat");
++
++  UErrorCode status = U_ZERO_ERROR;
++  const char *calendarType = uloc_toUnicodeLocaleType(
++      "calendar", ucal_getType(udat_getCalendar(format_.get()), &status));
++  resolved_.emplace(
++      u"locale", result.localeBcp47Object.getCanonicalizedLocaleId());
++  resolved_.emplace(u"calendar", impl_icu::toUTF16ASCII(calendarType));
++  resolved_.emplace(u"numberingSystem", getNumberingSystem(icuLocale));
++  resolved_.emplace(u"timeZone", timeZone);
++  if (auto cycle = findHourCycle(pattern)) {
++    resolved_.emplace(u"hour12", *cycle == u"h11" || *cycle == u"h12");
++    resolved_.emplace(u"hourCycle", std::move(*cycle));
++  }
++  if (dateStyle)
++    resolved_.emplace(u"dateStyle", *dateStyle);
++  if (timeStyle)
++    resolved_.emplace(u"timeStyle", *timeStyle);
++  if (hasStyle)
++    return vm::ExecutionStatus::RETURNED;
++
++  // What the pattern has, which can differ from what was asked for. Many
++  // calendars write an era that nobody asked for.
++  auto era = options->find(u"era");
++  if (era != options->end())
++    resolved_.emplace(u"era", era->second);
++  forEachRun(pattern, [&](char16_t letter, char16_t *, size_t length) {
++    if (letter == u'G')
++      return;
++    if (letter == u'S') {
++      resolved_.emplace(u"fractionalSecondDigits", static_cast<double>(length));
++      return;
++    }
++    const std::u16string letters = toFieldLetters(letter, length);
++    for (const DateField &field : kDateFields)
++      for (const FieldValue &value : field.values)
++        if (value.letters == letters)
++          resolved_.emplace(field.name, std::u16string(value.value));
++  });
++  return vm::ExecutionStatus::RETURNED;
++}
++
++/// https://402.ecma-international.org/8.0/#table-sanctioned-simple-unit-identifiers
++/// with the kind of measure under which ICU has each unit.
++constexpr std::pair<std::u16string_view, std::u16string_view> kUnits[] = {
++    {u"acre", u"area"},
++    {u"bit", u"digital"},
++    {u"byte", u"digital"},
++    {u"celsius", u"temperature"},
++    {u"centimeter", u"length"},
++    {u"day", u"duration"},
++    {u"degree", u"angle"},
++    {u"fahrenheit", u"temperature"},
++    {u"fluid-ounce", u"volume"},
++    {u"foot", u"length"},
++    {u"gallon", u"volume"},
++    {u"gigabit", u"digital"},
++    {u"gigabyte", u"digital"},
++    {u"gram", u"mass"},
++    {u"hectare", u"area"},
++    {u"hour", u"duration"},
++    {u"inch", u"length"},
++    {u"kilobit", u"digital"},
++    {u"kilobyte", u"digital"},
++    {u"kilogram", u"mass"},
++    {u"kilometer", u"length"},
++    {u"liter", u"volume"},
++    {u"megabit", u"digital"},
++    {u"megabyte", u"digital"},
++    {u"meter", u"length"},
++    {u"mile", u"length"},
++    {u"mile-scandinavian", u"length"},
++    {u"milliliter", u"volume"},
++    {u"millimeter", u"length"},
++    {u"millisecond", u"duration"},
++    {u"minute", u"duration"},
++    {u"month", u"duration"},
++    {u"ounce", u"mass"},
++    {u"percent", u"concentr"},
++    {u"petabyte", u"digital"},
++    {u"pound", u"mass"},
++    {u"second", u"duration"},
++    {u"stone", u"mass"},
++    {u"terabit", u"digital"},
++    {u"terabyte", u"digital"},
++    {u"week", u"duration"},
++    {u"yard", u"length"},
++    {u"year", u"duration"}};
++
++/// Returns "<kind>-<unit>", or nothing for a unit that ECMA-402 does not have.
++OptionalString toMeasureUnit(std::u16string_view unit) {
++  auto it = llvh::find_if(
++      kUnits, [&](const auto &pair) { return pair.first == unit; });
++  if (it == std::end(kUnits))
++    return std::nullopt;
++  return std::u16string(it->second) + u"-" + std::u16string(unit);
++}
++
++/// Returns the words of a number skeleton for \p unit, such as
++/// "kilometer-per-hour", or nothing if it is not valid.
++OptionalString toUnitSkeleton(std::u16string_view unit) {
++  if (auto measure = toMeasureUnit(unit))
++    return u"measure-unit/" + *measure;
++  constexpr std::u16string_view kPer = u"-per-";
++  size_t per = unit.find(kPer);
++  if (per == std::u16string_view::npos)
++    return std::nullopt;
++  auto numerator = toMeasureUnit(unit.substr(0, per));
++  auto denominator = toMeasureUnit(unit.substr(per + kPer.size()));
++  if (!numerator || !denominator)
++    return std::nullopt;
++  return u"measure-unit/" + *numerator + u" per-measure-unit/" + *denominator;
++}
++
++const char16_t *toNumberPartType(int32_t field, double number, bool isUnit) {
++  switch (field) {
++    case UNUM_INTEGER_FIELD:
++      return std::isnan(number) ? u"nan"
++          : std::isinf(number)  ? u"infinity"
++                                : u"integer";
++    case UNUM_FRACTION_FIELD:
++      return u"fraction";
++    case UNUM_DECIMAL_SEPARATOR_FIELD:
++      return u"decimal";
++    case UNUM_EXPONENT_SYMBOL_FIELD:
++      return u"exponentSeparator";
++    case UNUM_EXPONENT_SIGN_FIELD:
++      return u"exponentMinusSign";
++    case UNUM_EXPONENT_FIELD:
++      return u"exponentInteger";
++    case UNUM_GROUPING_SEPARATOR_FIELD:
++      return u"group";
++    case UNUM_CURRENCY_FIELD:
++      return u"currency";
++    case UNUM_PERCENT_FIELD:
++      return isUnit ? u"unit" : u"percentSign";
++    case UNUM_SIGN_FIELD:
++      return std::signbit(number) && !std::isnan(number) ? u"minusSign"
++                                                         : u"plusSign";
++    case UNUM_MEASURE_UNIT_FIELD:
++      return u"unit";
++    case UNUM_COMPACT_FIELD:
++      return u"compact";
++    default:
++      return u"literal";
++  }
++}
++
++struct NumberFormatWindows : NumberFormat {
++  vm::ExecutionStatus initialize(
++      vm::Runtime &runtime,
++      const std::vector<std::u16string> &locales,
++      const Options &options);
++
++  std::u16string formatNumber(double number, UFieldPositionIterator *fields)
++      const {
++    UErrorCode status = U_ZERO_ERROR;
++    // ICU writes the sign of NaN, which has none in ECMAScript.
++    unumf_formatDouble(
++        format_.get(),
++        std::isnan(number) ? std::abs(number) : number,
++        result_.get(),
++        &status);
++    if (fields)
++      unumf_resultGetAllFieldPositions(result_.get(), fields, &status);
++    return readText([&](UChar *text, int32_t size, UErrorCode *status) {
++      return unumf_resultToString(result_.get(), text, size, status);
++    });
++  }
++
++  NumberFormatterPtr format_;
++  /// Used again for each number.
++  FormattedNumberPtr result_;
++  Options resolved_;
++
++ private:
++  vm::ExecutionStatus readDigits(
++      vm::Runtime &runtime,
++      const Options &options,
++      double defaultMinimumFraction,
++      double defaultMaximumFraction,
++      bool isCompact,
++      std::u16string &skeleton);
++};
++
++/// https://402.ecma-international.org/8.0/#sec-setnfdigitoptions
++vm::ExecutionStatus NumberFormatWindows::readDigits(
++    vm::Runtime &runtime,
++    const Options &options,
++    double defaultMinimumFraction,
++    double defaultMaximumFraction,
++    bool isCompact,
++    std::u16string &skeleton) {
++  constexpr auto EXCEPTION = vm::ExecutionStatus::EXCEPTION;
++  auto read = [&](const char16_t *name, double minimum, double maximum) {
++    return impl_icu::getNumberOption(
++        runtime, options, name, minimum, maximum, std::nullopt);
++  };
++
++  auto integer = read(u"minimumIntegerDigits", 1, 21);
++  if (LLVM_UNLIKELY(integer == EXCEPTION))
++    return EXCEPTION;
++  const double minimumInteger = integer->value_or(1);
++  resolved_.emplace(u"minimumIntegerDigits", minimumInteger);
++  skeleton += u" integer-width/+";
++  skeleton.append(static_cast<size_t>(minimumInteger), u'0');
++
++  if (options.count(u"minimumSignificantDigits") ||
++      options.count(u"maximumSignificantDigits")) {
++    auto minimum = read(u"minimumSignificantDigits", 1, 21);
++    if (LLVM_UNLIKELY(minimum == EXCEPTION))
++      return EXCEPTION;
++    const double least = minimum->value_or(1);
++    auto maximum = read(u"maximumSignificantDigits", least, 21);
++    if (LLVM_UNLIKELY(maximum == EXCEPTION))
++      return EXCEPTION;
++    const double most = maximum->value_or(21);
++    resolved_.emplace(u"minimumSignificantDigits", least);
++    resolved_.emplace(u"maximumSignificantDigits", most);
++    skeleton += u' ';
++    skeleton.append(static_cast<size_t>(least), u'@');
++    skeleton.append(static_cast<size_t>(most - least), u'#');
++    return vm::ExecutionStatus::RETURNED;
++  }
++
++  auto minimum = read(u"minimumFractionDigits", 0, 20);
++  auto maximum =
++      minimum == EXCEPTION ? minimum : read(u"maximumFractionDigits", 0, 20);
++  if (LLVM_UNLIKELY(maximum == EXCEPTION))
++    return EXCEPTION;
++  // ICU rounds a compact number by itself.
++  if (isCompact && !minimum->has_value() && !maximum->has_value())
++    return vm::ExecutionStatus::RETURNED;
++
++  const double least = minimum->value_or(
++      std::min(defaultMinimumFraction, maximum->value_or(20)));
++  const double most =
++      maximum->value_or(std::max(defaultMaximumFraction, least));
++  if (least > most)
++    return runtime.raiseRangeError(
++        "maximumFractionDigits value is out of range.");
++  resolved_.emplace(u"minimumFractionDigits", least);
++  resolved_.emplace(u"maximumFractionDigits", most);
++  if (most == 0) {
++    skeleton += u" precision-integer";
++  } else {
++    skeleton += u" .";
++    skeleton.append(static_cast<size_t>(least), u'0');
++    skeleton.append(static_cast<size_t>(most - least), u'#');
++  }
++  return vm::ExecutionStatus::RETURNED;
++}
++
++/// https://402.ecma-international.org/8.0/#sec-initializenumberformat
++vm::ExecutionStatus NumberFormatWindows::initialize(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) {
++  constexpr auto EXCEPTION = vm::ExecutionStatus::EXCEPTION;
++
++  auto requestedLocales =
++      LocaleBCP47Object::canonicalizeLocaleList(runtime, locales);
++  if (LLVM_UNLIKELY(requestedLocales == EXCEPTION))
++    return EXCEPTION;
++  Options requested;
++  if (readLocaleMatcher(runtime, options, requested) == EXCEPTION ||
++      readExtensionOption(
++          runtime, options, u"numberingSystem", u"nu", requested) == EXCEPTION)
++    return EXCEPTION;
++  static constexpr std::u16string_view kKeys[] = {u"nu"};
++  auto result = impl_icu::resolveLocale(
++      *requestedLocales, requested, kKeys, isExtensionTypeSupported);
++  const std::string icuLocale = toIcuLocale(
++      result.localeBcp47Object,
++      std::nullopt,
++      findExtension(result.resolvedOpts, u"nu"));
++
++  OptionalString style = u"decimal", currency, currencyDisplay = u"symbol",
++                 currencySign = u"standard", unit, unitDisplay = u"short",
++                 notation = u"standard", compactDisplay = u"short",
++                 signDisplay = u"auto";
++  if (readOption(
++          runtime,
++          options,
++          u"style",
++          {u"decimal", u"percent", u"currency", u"unit"},
++          style) == EXCEPTION ||
++      readOption(runtime, options, u"currency", {}, currency) == EXCEPTION ||
++      readOption(
++          runtime,
++          options,
++          u"currencyDisplay",
++          {u"code", u"symbol", u"narrowSymbol", u"name"},
++          currencyDisplay) == EXCEPTION ||
++      readOption(
++          runtime,
++          options,
++          u"currencySign",
++          {u"standard", u"accounting"},
++          currencySign) == EXCEPTION ||
++      readOption(runtime, options, u"unit", {}, unit) == EXCEPTION ||
++      readOption(
++          runtime,
++          options,
++          u"unitDisplay",
++          {u"short", u"narrow", u"long"},
++          unitDisplay) == EXCEPTION ||
++      readOption(
++          runtime,
++          options,
++          u"notation",
++          {u"standard", u"scientific", u"engineering", u"compact"},
++          notation) == EXCEPTION ||
++      readOption(
++          runtime,
++          options,
++          u"compactDisplay",
++          {u"short", u"long"},
++          compactDisplay) == EXCEPTION ||
++      readOption(
++          runtime,
++          options,
++          u"signDisplay",
++          {u"auto", u"never", u"always", u"exceptZero"},
++          signDisplay) == EXCEPTION)
++    return EXCEPTION;
++
++  if (currency) {
++    if (currency->size() != 3 ||
++        !llvh::all_of(toASCIIUppercase(*currency), [](char16_t letter) {
++          return letter >= u'A' && letter <= u'Z';
++        }))
++      return runtime.raiseRangeError(
++          vm::TwineChar16("Invalid currency code : ") +
++          vm::TwineChar16(currency->c_str()));
++    currency = toASCIIUppercase(*currency);
++  }
++  OptionalString unitSkeleton;
++  if (unit) {
++    unitSkeleton = toUnitSkeleton(*unit);
++    if (!unitSkeleton)
++      return runtime.raiseRangeError(
++          vm::TwineChar16("Invalid unit argument for Intl.NumberFormat() '") +
++          vm::TwineChar16(unit->c_str()) + "'");
++  }
++
++  const bool isCurrency = *style == u"currency";
++  const bool isPercent = *style == u"percent";
++  const bool isCompact = *notation == u"compact";
++  resolved_.emplace(
++      u"locale", result.localeBcp47Object.getCanonicalizedLocaleId());
++  resolved_.emplace(u"numberingSystem", getNumberingSystem(icuLocale));
++  resolved_.emplace(u"style", *style);
++  resolved_.emplace(u"notation", *notation);
++  resolved_.emplace(u"signDisplay", *signDisplay);
++
++  // ICU rounds half to even by itself.
++  std::u16string skeleton = u"rounding-mode-half-up";
++  double minimumFraction = 0;
++  double maximumFraction = isPercent ? 0 : 3;
++  if (isPercent) {
++    skeleton += u" percent scale/100";
++  } else if (isCurrency) {
++    skeleton += u" currency/" + *currency;
++    skeleton += *currencyDisplay == u"code"   ? u" unit-width-iso-code"
++        : *currencyDisplay == u"name"         ? u" unit-width-full-name"
++        : *currencyDisplay == u"narrowSymbol" ? u" unit-width-narrow"
++                                              : u" unit-width-short";
++    UErrorCode status = U_ZERO_ERROR;
++    minimumFraction = maximumFraction =
++        ucurr_getDefaultFractionDigits(currency->c_str(), &status);
++    resolved_.emplace(u"currency", *currency);
++    resolved_.emplace(u"currencyDisplay", *currencyDisplay);
++    resolved_.emplace(u"currencySign", *currencySign);
++  } else if (*style == u"unit") {
++    skeleton += u" " + *unitSkeleton;
++    skeleton += *unitDisplay == u"long" ? u" unit-width-full-name"
++        : *unitDisplay == u"narrow"     ? u" unit-width-narrow"
++                                        : u" unit-width-short";
++    resolved_.emplace(u"unit", *unit);
++    resolved_.emplace(u"unitDisplay", *unitDisplay);
++  }
++
++  if (*notation == u"scientific" || *notation == u"engineering") {
++    skeleton += u" " + *notation;
++  } else if (isCompact) {
++    skeleton += u" compact-" + *compactDisplay;
++    resolved_.emplace(u"compactDisplay", *compactDisplay);
++  }
++
++  if (readDigits(
++          runtime,
++          options,
++          minimumFraction,
++          maximumFraction,
++          isCompact,
++          skeleton) == EXCEPTION)
++    return EXCEPTION;
++
++  auto useGrouping = impl_icu::getBoolOption(options, u"useGrouping", true);
++  resolved_.emplace(u"useGrouping", *useGrouping);
++  skeleton += !*useGrouping ? u" group-off"
++      : isCompact           ? u" group-min2"
++                            : u" group-auto";
++
++  const bool isAccounting = isCurrency && *currencySign == u"accounting";
++  skeleton +=
++      isAccounting && *signDisplay != u"never" ? u" sign-accounting" : u" sign";
++  if (*signDisplay == u"exceptZero")
++    skeleton += u"-except-zero";
++  else if (!isAccounting || *signDisplay != u"auto")
++    skeleton += u"-" + *signDisplay;
++
++  UErrorCode status = U_ZERO_ERROR;
++  format_.reset(unumf_openForSkeletonAndLocale(
++      skeleton.data(), skeleton.size(), icuLocale.c_str(), &status));
++  result_.reset(unumf_openResult(&status));
++  if (LLVM_UNLIKELY(U_FAILURE(status)))
++    return runtime.raiseRangeError("Invalid options for Intl.NumberFormat");
++  return vm::ExecutionStatus::RETURNED;
++}
++
++template <typename T, typename BaseT>
++vm::CallResult<std::unique_ptr<BaseT>> createInstance(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) {
++  auto instance = std::make_unique<T>();
++  if (LLVM_UNLIKELY(
++          instance->initialize(runtime, locales, options) ==
++          vm::ExecutionStatus::EXCEPTION))
++    return vm::ExecutionStatus::EXCEPTION;
++  return std::move(instance);
++}
++
++/// https://402.ecma-international.org/8.0/#sup-string.prototype.tolocalelowercase
++template <typename Convert>
++vm::CallResult<std::u16string> convertCase(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const std::u16string &str,
++    Convert convert) {
++  auto requested = LocaleBCP47Object::canonicalizeLocaleList(runtime, locales);
++  if (LLVM_UNLIKELY(requested == vm::ExecutionStatus::EXCEPTION))
++    return vm::ExecutionStatus::EXCEPTION;
++  const std::string locale = requested->empty()
++      ? uloc_getDefault()
++      : impl_icu::convertBCP47toICULocale(requested->front().getLocaleNoExt());
++  return readText([&](UChar *text, int32_t size, UErrorCode *status) {
++    return convert(text, size, str.data(), str.size(), locale.c_str(), status);
++  });
++}
++
++} // namespace
++
++vm::CallResult<std::u16string> toLocaleLowerCase(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const std::u16string &str) {
++  return convertCase(runtime, locales, str, u_strToLower);
++}
++
++vm::CallResult<std::u16string> toLocaleUpperCase(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const std::u16string &str) {
++  return convertCase(runtime, locales, str, u_strToUpper);
++}
++
++Collator::Collator() = default;
++Collator::~Collator() = default;
++
++vm::CallResult<std::vector<std::u16string>> Collator::supportedLocalesOf(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) noexcept {
++  return impl_icu::Collator::supportedLocalesOf(runtime, locales, options);
++}
++
++vm::CallResult<std::unique_ptr<Collator>> Collator::create(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) noexcept {
++  return createInstance<impl_icu::Collator, Collator>(
++      runtime, locales, options);
++}
++
++Options Collator::resolvedOptions() noexcept {
++  return static_cast<impl_icu::Collator *>(this)->resolvedOptions();
++}
++
++double Collator::compare(
++    const std::u16string &x,
++    const std::u16string &y) noexcept {
++  return static_cast<impl_icu::Collator *>(this)->compare(x, y);
++}
++
++DateTimeFormat::DateTimeFormat() = default;
++DateTimeFormat::~DateTimeFormat() = default;
++
++vm::CallResult<std::vector<std::u16string>> DateTimeFormat::supportedLocalesOf(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) noexcept {
++  return impl_icu::supportedLocales(runtime, locales, options);
++}
++
++vm::CallResult<std::unique_ptr<DateTimeFormat>> DateTimeFormat::create(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) noexcept {
++  return createInstance<DateTimeFormatWindows, DateTimeFormat>(
++      runtime, locales, options);
++}
++
++Options DateTimeFormat::resolvedOptions() noexcept {
++  return static_cast<DateTimeFormatWindows *>(this)->resolved_;
++}
++
++std::u16string DateTimeFormat::format(double jsTimeValue) noexcept {
++  return static_cast<DateTimeFormatWindows *>(this)->formatDate(
++      jsTimeValue, nullptr);
++}
++
++Parts DateTimeFormat::formatToParts(double jsTimeValue) noexcept {
++  UErrorCode status = U_ZERO_ERROR;
++  FieldsPtr fields{ufieldpositer_open(&status)};
++  const std::u16string text =
++      static_cast<DateTimeFormatWindows *>(this)->formatDate(
++          jsTimeValue, fields.get());
++  const std::u16string_view view = text;
++  Parts parts;
++  int32_t from = 0, begin = 0, end = 0, field;
++  while ((field = ufieldpositer_next(fields.get(), &begin, &end)) >= 0) {
++    addPart(parts, u"literal", view.substr(from, begin - from));
++    addPart(parts, toDatePartType(field), view.substr(begin, end - begin));
++    from = end;
++  }
++  addPart(parts, u"literal", view.substr(from));
++  return parts;
++}
++
++NumberFormat::NumberFormat() = default;
++NumberFormat::~NumberFormat() = default;
++
++vm::CallResult<std::vector<std::u16string>> NumberFormat::supportedLocalesOf(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) noexcept {
++  return impl_icu::supportedLocales(runtime, locales, options);
++}
++
++vm::CallResult<std::unique_ptr<NumberFormat>> NumberFormat::create(
++    vm::Runtime &runtime,
++    const std::vector<std::u16string> &locales,
++    const Options &options) noexcept {
++  return createInstance<NumberFormatWindows, NumberFormat>(
++      runtime, locales, options);
++}
++
++Options NumberFormat::resolvedOptions() noexcept {
++  return static_cast<NumberFormatWindows *>(this)->resolved_;
++}
++
++std::u16string NumberFormat::format(double number) noexcept {
++  return static_cast<NumberFormatWindows *>(this)->formatNumber(
++      number, nullptr);
++}
++
++Parts NumberFormat::formatToParts(double number) noexcept {
++  auto *format = static_cast<NumberFormatWindows *>(this);
++  UErrorCode status = U_ZERO_ERROR;
++  FieldsPtr fields{ufieldpositer_open(&status)};
++  const std::u16string text = format->formatNumber(number, fields.get());
++  const bool isUnit = format->resolved_.at(u"style").getString() == u"unit";
++
++  // The integer reaches over its group separators, so a shorter field cuts a
++  // longer one into pieces.
++  struct Range {
++    int32_t field, begin, end;
++  };
++  std::vector<Range> ranges{{-1, 0, static_cast<int32_t>(text.size())}};
++  Range range;
++  while ((range.field =
++              ufieldpositer_next(fields.get(), &range.begin, &range.end)) >= 0)
++    ranges.push_back(range);
++  std::stable_sort(
++      ranges.begin(), ranges.end(), [](const Range &left, const Range &right) {
++        return left.end - left.begin > right.end - right.begin;
++      });
++  std::vector<size_t> owners(text.size());
++  for (size_t i = 0; i < ranges.size(); ++i)
++    std::fill(
++        owners.begin() + ranges[i].begin, owners.begin() + ranges[i].end, i);
++
++  Parts parts;
++  for (size_t begin = 0; begin < text.size();) {
++    size_t end = begin + 1;
++    while (end < text.size() && owners[end] == owners[begin])
++      ++end;
++    addPart(
++        parts,
++        toNumberPartType(ranges[owners[begin]].field, number, isUnit),
++        std::u16string_view(text).substr(begin, end - begin));
++    begin = end;
++  }
++  return parts;
++}
++
++} // namespace platform_intl
++} // namespace hermes
+diff --git a/lib/Platform/Intl/impl_icu/LocaleResolver.cpp b/lib/Platform/Intl/impl_icu/LocaleResolver.cpp
+index 844a314..eb5ce95 100644
+--- a/lib/Platform/Intl/impl_icu/LocaleResolver.cpp
++++ b/lib/Platform/Intl/impl_icu/LocaleResolver.cpp
+@@ -21,6 +21,7 @@ namespace platform_intl {
+ namespace impl_icu {
+ namespace {
+ 
++#ifndef USE_WIN10_ICU
+ /**
+  * Returns all available locales from ICU.
+  * @return all available locales in BCP47 and ICU format.
+@@ -39,6 +40,7 @@ const std::unordered_set<std::string> &getAvailableLocales() {
+   }();
+   return *availableLocales;
+ }
++#endif
+ 
+ /**
+  * Returns a BCP47 locale object for the default locale.
+@@ -46,8 +48,16 @@ const std::unordered_set<std::string> &getAvailableLocales() {
+  * without an associated locale on failure.
+  */
+ LocaleBCP47Object getDefaultLocale() {
++#ifdef USE_WIN10_ICU
++  // Windows appends the calendar and the clock of the user's settings.
++  char locale[ULOC_FULLNAME_CAPACITY];
++  UErrorCode status = U_ZERO_ERROR;
++  uloc_getBaseName(uloc_getDefault(), locale, ULOC_FULLNAME_CAPACITY, &status);
++#else
++  const char *locale = uloc_getDefault();
++#endif
+   return LocaleBCP47Object::forLanguageTag(
+-             toUTF16ASCII(convertICUtoBCP47Locale(uloc_getDefault())))
++             toUTF16ASCII(convertICUtoBCP47Locale(locale)))
+       .value_or(LocaleBCP47Object());
+ }
+ 
+@@ -69,6 +79,52 @@ LocaleBCP47Object toLocaleBCP47ObjectWithExtensions(
+   return result;
+ }
+ 
++#ifdef USE_WIN10_ICU
++/**
++ * Returns whether ICU has data for a locale under this name.
++ * @param localeICU a locale in ICU format
++ */
++bool isAvailableLocale(std::string_view localeICU) {
++  const int32_t countAvailable = uloc_countAvailable();
++  for (int32_t i = 0; i < countAvailable; ++i) {
++    if (localeICU == uloc_getAvailable(i)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++/**
++ * Returns the longest prefix of the given locale for which ICU has data. A
++ * locale without its script counts too: ICU has zh-TW as zh-Hant-TW only.
++ * https://tc39.es/ecma402/#sec-bestavailablelocale
++ * @param locale a structurally valid and canonicalized BCP47 locale identifier
++ * @return the prefix, or empty string if there is none.
++ */
++std::string bestAvailableLocale(std::u16string_view locale) {
++  std::u16string candidate{locale};
++  while (true) {
++    std::string localeICU = convertBCP47toICULocale(candidate);
++    char likely[ULOC_FULLNAME_CAPACITY];
++    UErrorCode status = U_ZERO_ERROR;
++    uloc_addLikelySubtags(
++        localeICU.c_str(), likely, ULOC_FULLNAME_CAPACITY, &status);
++    if (isAvailableLocale(localeICU) ||
++        (U_SUCCESS(status) && isAvailableLocale(likely))) {
++      return toUTF8ASCII(candidate);
++    }
++
++    size_t pos = candidate.rfind(u'-');
++    if (pos == std::u16string::npos) {
++      return std::string();
++    }
++    if (pos >= 2 && candidate[pos - 2] == u'-') {
++      pos -= 2;
++    }
++    candidate.resize(pos);
++  }
++}
++#else
+ /**
+  * Returns the "lookup" available locale for the given requested locale.
+  * https://tc39.es/ecma402/#sec-bestavailablelocale
+@@ -110,6 +166,7 @@ std::string bestAvailableLocale(std::u16string_view locale) {
+     candidate.resize(pos);
+   }
+ }
++#endif
+ 
+ /**
+  * Returns the "lookup" available locale given the priority list of
+@@ -161,6 +218,10 @@ LocaleBCP47Object lookupMatcher(
+  */
+ std::string bestFitBestAvailableLocale(
+     const LocaleBCP47Object &localeBCP47Object) {
++#ifdef USE_WIN10_ICU
++  // The matcher of ICU needs a function that Windows 10 does not have.
++  return bestAvailableLocale(localeBCP47Object.getLocaleNoExt());
++#else
+   UErrorCode status = U_ZERO_ERROR;
+   char result[ULOC_FULLNAME_CAPACITY + 1]; // +1 for null terminator
+   UAcceptResult outResult = ULOC_ACCEPT_VALID;
+@@ -193,6 +254,7 @@ std::string bestFitBestAvailableLocale(
+   }
+ 
+   return std::string();
++#endif
+ }
+ 
+ /**
+diff --git a/lib/VM/JSLib/Intl.cpp b/lib/VM/JSLib/Intl.cpp
+index d936f56..254ec40 100644
+--- a/lib/VM/JSLib/Intl.cpp
++++ b/lib/VM/JSLib/Intl.cpp
+@@ -1646,6 +1646,25 @@ CallResult<HermesValue> intlStringPrototypeLocaleCompare(
+   if (LLVM_UNLIKELY(localesRes == ExecutionStatus::EXCEPTION)) {
+     return ExecutionStatus::EXCEPTION;
+   }
++#ifdef USE_WIN10_ICU
++  // To open a collator takes far longer than to compare, and a sort compares
++  // many strings with the same one.
++  if (args.getArg(2).isUndefined()) {
++    static thread_local std::vector<std::u16string> locales;
++    static thread_local std::unique_ptr<platform_intl::Collator> collator;
++    if (!collator || locales != *localesRes) {
++      CallResult<std::unique_ptr<platform_intl::Collator>> newRes =
++          platform_intl::Collator::create(runtime, *localesRes, {});
++      if (LLVM_UNLIKELY(newRes == ExecutionStatus::EXCEPTION)) {
++        return ExecutionStatus::EXCEPTION;
++      }
++      collator = std::move(*newRes);
++      locales = std::move(*localesRes);
++    }
++    return HermesValue::encodeTrustedNumberValue(
++        collator->compare(*thisRes, *thatRes));
++  }
++#endif
+   CallResult<platform_intl::Options> optionsRes =
+       normalizeOptions(runtime, args.getArgHandle(2), kCollatorOptions);
+   if (LLVM_UNLIKELY(optionsRes == ExecutionStatus::EXCEPTION)) {
