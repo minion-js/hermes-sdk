@@ -74,10 +74,10 @@ index 0503bc1..01320a4 100644
  endif()
 diff --git a/lib/Platform/Intl/PlatformIntlWindows.cpp b/lib/Platform/Intl/PlatformIntlWindows.cpp
 new file mode 100644
-index 0000000..5e67d79
+index 0000000..753c45f
 --- /dev/null
 +++ b/lib/Platform/Intl/PlatformIntlWindows.cpp
-@@ -0,0 +1,1307 @@
+@@ -0,0 +1,1351 @@
 +/*
 + * Copyright (c) Meta Platforms, Inc. and affiliates.
 + *
@@ -92,6 +92,7 @@ index 0000000..5e67d79
 +#include "hermes/Platform/Intl/PlatformIntl.h"
 +#include "hermes/Platform/Intl/PlatformIntlShared.h"
 +#include "hermes/Platform/Unicode/icu.h"
++#include "hermes/VM/JSLib/JSLibStorage.h"
 +#include "impl_icu/Collator.h"
 +#include "impl_icu/IntlUtils.h"
 +#include "impl_icu/LocaleBCP47Object.h"
@@ -512,6 +513,10 @@ index 0000000..5e67d79
 +    locale_ = icuLocale;
 +  }
 +
++  explicit operator bool() const {
++    return static_cast<bool>(generator_);
++  }
++
 +  std::u16string getPattern(std::u16string_view skeleton) const {
 +    return readText([&](UChar *text, int32_t size, UErrorCode *status) {
 +      return udatpg_getBestPatternWithOptions(
@@ -604,7 +609,33 @@ index 0000000..5e67d79
 +      const std::vector<std::u16string> &locales,
 +      const Options &inputOptions);
 +
++  /// Returns the time at which the clock of format_ shows what the Date of the
++  /// program shows at \p time. The two differ in years for which the C library
++  /// does not know the rules of the user's time zone.
++  double toFormatTime(double time) const {
++    if (!localOffsets_)
++      return time;
++    const double local = vm::localTime(time, *localOffsets_);
++    if (!hasZoneName_)
++      return local;
++
++    UErrorCode status = U_ZERO_ERROR;
++    CalendarPtr calendar{ucal_clone(udat_getCalendar(format_.get()), &status)};
++    auto fromLocal = [&](double at) {
++      ucal_setMillis(calendar.get(), at, &status);
++      return local - ucal_get(calendar.get(), UCAL_ZONE_OFFSET, &status) -
++          ucal_get(calendar.get(), UCAL_DST_OFFSET, &status);
++    };
++    // The first guess is wrong if the zone changed its offset in between. No
++    // time is right if the zone skipped this hour: then the clock is ahead, as
++    // where a program asks for such an hour.
++    const double guess = fromLocal(time);
++    const double result = fromLocal(guess);
++    return fromLocal(result) == result ? result : std::max(guess, result);
++  }
++
 +  std::u16string formatDate(double time, UFieldPositionIterator *fields) const {
++    time = toFormatTime(time);
 +    std::u16string text =
 +        readText([&](UChar *text, int32_t size, UErrorCode *status) {
 +          return udat_formatForFields(
@@ -618,6 +649,9 @@ index 0000000..5e67d79
 +
 +  std::shared_ptr<UDateFormat> format_;
 +  Options resolved_;
++  /// The offsets of the program's Date, or null if a time zone was asked for.
++  vm::LocalTimeOffsetCache *localOffsets_ = nullptr;
++  bool hasZoneName_ = false;
 +};
 +
 +/// https://402.ecma-international.org/8.0/#sec-initializedatetimeformat
@@ -686,6 +720,7 @@ index 0000000..5e67d79
 +        readText([](UChar *text, int32_t size, UErrorCode *status) {
 +          return ucal_getDefaultTimeZone(text, size, status);
 +        }));
++    localOffsets_ = &runtime.getJSLibStorage()->localTimeOffsetCache;
 +  }
 +
 +  // The letters of each field that was asked for.
@@ -734,6 +769,8 @@ index 0000000..5e67d79
 +    return EXCEPTION;
 +
 +  PatternGenerator generator(icuLocale);
++  if (LLVM_UNLIKELY(!generator))
++    return runtime.raiseRangeError("Invalid options for Intl.DateTimeFormat");
 +  const std::u16string defaultHourCycle =
 +      findHourCycle(generator.getPattern(u"j")).value_or(u"h23");
 +  if (hour12) {
@@ -772,7 +809,14 @@ index 0000000..5e67d79
 +    pattern = generator.getPattern(skeleton);
 +    replaceHours(pattern, hourLetter);
 +  }
-+  format_ = shareDateFormat(icuLocale, timeZone, pattern);
++  forEachRun(pattern, [&](char16_t letter, char16_t *, size_t) {
++    hasZoneName_ |= std::u16string_view(u"zZOvVXx").find(letter) !=
++        std::u16string_view::npos;
++  });
++  // The local time of the program is written as if it were one of UTC.
++  const bool isWrittenAsUTC = localOffsets_ && !hasZoneName_;
++  format_ =
++      shareDateFormat(icuLocale, isWrittenAsUTC ? u"UTC" : timeZone, pattern);
 +  if (LLVM_UNLIKELY(!format_))
 +    return runtime.raiseRangeError("Invalid options for Intl.DateTimeFormat");
 +

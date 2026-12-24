@@ -553,7 +553,10 @@ function Invoke-Test([string[]]$Names) {
             Invoke-Tool $ninja @('-C', $buildDir)
 
             Write-Step "Running the $name smoke test"
+            # A zone of the C library that no computer has, so Date and ICU differ on each of them.
+            $env:TZ = 'XXX-11:30'
             Invoke-Tool (Join-Path $buildDir 'hermes_smoke.exe') @((Join-Path $testRoot 'smoke.js'), $bytecode)
+            Remove-Item Env:TZ
         }
     }
 }

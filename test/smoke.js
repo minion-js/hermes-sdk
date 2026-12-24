@@ -70,6 +70,9 @@ check('DateTimeFormat in Japanese', new Date(leapDay).toLocaleDateString('ja', l
 check('formatToParts', german.formatToParts(leapDay).map(({ type }) => type).join(), 'weekday,literal,day,literal,month,literal,year');
 check('time zone', new Intl.DateTimeFormat('de', { hour: '2-digit', minute: '2-digit', timeZone: 'America/New_York' }).format(leapDay), '07:00');
 check('time zone name', new Intl.DateTimeFormat('en', { timeZone: 'europe/berlin' }).resolvedOptions().timeZone, 'Europe/Berlin');
+const local = new Date(1990, 0, 15, 0, 30);
+check('local date', local.toLocaleString('en-US'), '1/15/1990, 12:30:00 AM');
+check('local date with a zone name', local.toLocaleString('en-US', { dateStyle: 'short', timeStyle: 'long' }).startsWith('1/15/90, 12:30:00 AM '), true);
 check('hour cycle', new Intl.DateTimeFormat('en', { hour: 'numeric', hour12: false }).resolvedOptions().hourCycle, 'h23');
 check('currency', new Intl.NumberFormat('de', { style: 'currency', currency: 'EUR' }).format(-1234.5), '-1.234,50\u00a0€');
 check('compact number', new Intl.NumberFormat('en', { notation: 'compact' }).format(1234567), '1.2M');

@@ -108,6 +108,9 @@ be shipped. It calls no function that is newer than Windows 10 2004.
   its clock and calendar.
 - The texts come from the ICU of the Windows version, so they can differ in details from a newer
   ICU, for example that of Node.js.
+- Without a `timeZone`, a text has the date and the time that `getDate()` and `getHours()` give. The
+  `Date` of Hermes on Windows applies today's rules of the user's time zone to every year; with a
+  `timeZone`, a text follows the history of that zone.
 - Equal date formats of a thread share one ICU format, which takes about 60 KB.
 - A language tag with a variant of four characters, such as `de-1996`, is valid. Hermes rejected it.
 
