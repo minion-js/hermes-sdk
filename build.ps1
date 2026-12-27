@@ -335,6 +335,14 @@ function Build-Hermes([hashtable]$Info, [string[]]$BuildTargets) {
             '-DHERMES_MSVC_MP=OFF'
         )
 
+        # Use compact values on x64 without reserving a contiguous 4 GiB heap.
+        if ($Info.Cpu -eq 'x64') {
+            $arguments += @(
+                '-DHERMESVM_HEAP_HV_MODE=HEAP_HV_PREFER32',
+                '-DHERMESVM_LOG_HEAP_SEGMENT_SIZE=21',
+                '-DHERMESVM_ALLOW_CONTIGUOUS_HEAP=OFF'
+            )
+        }
         if ($hostTools) { $arguments += "-DIMPORT_HOST_COMPILERS=$(ConvertTo-CMakePath $hostTools)" }
 
         Invoke-Tool $cmake $arguments
