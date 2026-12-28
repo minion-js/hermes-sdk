@@ -191,3 +191,26 @@ Bump `RELEASE` for every new release on the same revision.
 The scripts, test, workflow and documentation here are MIT licensed ([`LICENSE`](LICENSE)). The
 SDK builds are Hermes code under its MIT license, with bundled third-party code under its own
 licenses; see [`NOTICE`](NOTICE).
+
+## Optional Windows x64 profile build
+
+Use a separate work and output directory. Run `./build.ps1 sync` once. Use the
+same checkout, LLVM version and patches for training and packaging.
+
+1. Set `$env:HERMES_PGO = 'generate'` and run `./build.ps1 build windows-x64`.
+   The instrumented DLL in `build/windows-x64-train/lib` is for training only.
+2. Load it in a local copy of the host. Set `LLVM_PROFILE_FILE` to an absolute
+   path ending in `%p.profraw`. Exercise startup, navigation, hover, scrolling,
+   page transitions and list creation. On Windows call the training DLL's
+   exported `int __llvm_profile_write_file(void)` before terminating the host
+   if normal shutdown does not flush the counters. Check for nonempty files.
+3. Merge the raw profiles with the matching LLVM tools. For example,
+   `llvm-profdata merge -weighted-input=5,list.profraw navigation.profraw -o app.profdata`.
+   Retain the input weights and merged file with the local build records.
+4. Set `$env:HERMES_PGO = (Resolve-Path ./app.profdata).Path`, then run
+   `./build.ps1 build windows-x64` and `./build.ps1 test windows-x64`.
+   This uses ThinLTO and lld-link. The package records the profile SHA-256.
+   Clear `HERMES_PGO` to return to the default toolchain.
+
+When updating Hermes check the whole-archive option in `lib/CMakeLists.txt`
+against `profile.cmake`. Regenerate the profile for every compiler or source change.

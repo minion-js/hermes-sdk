@@ -1,0 +1,13 @@
+# lld-link needs the archive file, not the MSVC target name.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  function(resolve_vm_archive)
+    get_target_property(options hermesvm LINK_OPTIONS)
+    list(FIND options "/WHOLEARCHIVE:hermesvm_a" index)
+    if(index EQUAL -1)
+      message(FATAL_ERROR "Review Hermes whole-archive flags before profiling")
+    endif()
+    list(TRANSFORM options REPLACE "^/WHOLEARCHIVE:hermesvm_a$" "/WHOLEARCHIVE:$<TARGET_FILE:hermesvm_a>")
+    set_property(TARGET hermesvm PROPERTY LINK_OPTIONS "${options}")
+  endfunction()
+  cmake_language(DEFER CALL resolve_vm_archive)
+endif()

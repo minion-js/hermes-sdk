@@ -14,6 +14,7 @@ Environment:
   HERMES_SDK_WORK  checkout and build directory (default: $HOME\hermes-sdk-work)
   HERMES_SDK_OUT   where the release zips and SHA256SUMS are written (default: .\out)
   MINION_RELEASE   the <n> in the <revision>-minion.<n> release tag (default: from .\RELEASE)
+  HERMES_PGO       windows-x64 only: generate, or a merged LLVM .profdata file for ThinLTO
   JOBS             ninja parallelism (default: logical CPU count)
 #>
 param(
@@ -269,6 +270,17 @@ function Get-LlvmBin([string]$VisualStudio) {
 # Configures and builds $BuildTargets for one SDK target. Returns the build directory.
 function Build-Hermes([hashtable]$Info, [string[]]$BuildTargets) {
     $buildDir = Join-Path $Work "build\$($Info.Name)"
+    $profile = $env:HERMES_PGO
+    if ($profile) {
+        if ($HostCpu -ne 'x64' -or $Info.Cpu -ne 'x64') { throw 'HERMES_PGO requires a native windows-x64 build.' }
+        if ($profile -eq 'generate') {
+            $buildDir += '-train'
+        } else {
+            $profile = (Resolve-Path -LiteralPath $profile -ErrorAction Stop).Path
+            $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $profile).Hash
+            $buildDir += "-pgo-$($digest.Substring(0, 12))"
+        }
+    }
     $components = @('Microsoft.VisualStudio.Component.VC.Llvm.Clang', $Info.Component)
     $hostTools = $null
 
@@ -345,6 +357,26 @@ function Build-Hermes([hashtable]$Info, [string[]]$BuildTargets) {
         }
         if ($hostTools) { $arguments += "-DIMPORT_HOST_COMPILERS=$(ConvertTo-CMakePath $hostTools)" }
 
+        $compiler = 'MSVC link.exe'
+        if ($profile) {
+            $arguments += @(
+                "-DCMAKE_LINKER=$(ConvertTo-CMakePath (Join-Path $llvm 'lld-link.exe'))",
+                "-DCMAKE_AR=$(ConvertTo-CMakePath (Join-Path $llvm 'llvm-lib.exe'))",
+                "-DCMAKE_PROJECT_INCLUDE=$(ConvertTo-CMakePath (Join-Path $Root 'profile.cmake'))"
+            )
+            if ($profile -eq 'generate') {
+                $flags = '/clang:-fprofile-generate'
+                $resource = @(Get-ToolOutput $clangCl @('/clang:-print-resource-dir'))[0].Trim()
+                $lib = ConvertTo-CMakePath (Join-Path $resource 'lib/windows/clang_rt.profile-x86_64.lib')
+                $arguments += "-DCMAKE_SHARED_LINKER_FLAGS=/machine:x64 /include:__llvm_profile_runtime /EXPORT:__llvm_profile_write_file `"$lib`""
+                $arguments += "-DCMAKE_EXE_LINKER_FLAGS=/machine:x64 `"$lib`""
+            } else {
+                $flags = "/clang:-flto=thin `"/clang:-fprofile-use=$(ConvertTo-CMakePath $profile)`""
+                $compiler = "lld-link, ThinLTO and PGO (profile SHA-256 $digest)"
+            }
+            $arguments += "-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG -Wno-undef $flags"
+            $arguments += "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /EHsc -Wno-undef $flags"
+        }
         Invoke-Tool $cmake $arguments
 
         Write-Step "Building $($BuildTargets -join ', ') for $($Info.Name)"
@@ -352,6 +384,7 @@ function Build-Hermes([hashtable]$Info, [string[]]$BuildTargets) {
 
         if ($BuildTargets -contains 'hermesvm') {
             $script:Toolchain = @{
+                Linker = $compiler
                 Clang = @(Get-ToolOutput $clangCl @('--version'))[0].Trim()
                 Msvc = $env:VCToolsVersion
                 Sdk = $env:WindowsSDKVersion.TrimEnd('\')
@@ -416,7 +449,7 @@ The runtime executes Hermes bytecode version $bytecode. Compile bundles with
 
 ## Build
 
-- CMake Release with clang-cl and MSVC link.exe, against the DLL C runtime (``/MD``).
+- CMake Release with clang-cl and $($script:Toolchain.Linker), against the DLL C runtime (``/MD``).
 - $($script:Toolchain.Clang); MSVC $($script:Toolchain.Msvc); Windows SDK $($script:Toolchain.Sdk).
 - ``Intl`` uses the ICU of Windows (``icu.dll``); runs on Windows 10 2004 and later.
 - The debugger (CDP, heap snapshots) is disabled.
@@ -499,6 +532,10 @@ function Invoke-Build([string[]]$Names) {
     foreach ($name in $Names) {
         $info = Get-TargetInfo $name
         $buildDir = Build-Hermes $info @('hermesvm')
+        if ($env:HERMES_PGO -eq 'generate') {
+            Write-Step "Training DLL only (not packaged): $buildDir/lib/hermesvm.dll"
+            return
+        }
         New-Package $info $buildDir
     }
 
@@ -572,6 +609,13 @@ function Invoke-Test([string[]]$Names) {
 if ($Targets.Count -eq 0) { $Targets = $AllTargets }
 
 foreach ($target in $Targets) { [void](Get-TargetInfo $target) }
+
+if ($env:HERMES_PGO -and ($Targets.Count -ne 1 -or $Targets[0] -ne 'windows-x64')) {
+    throw 'Select only windows-x64 when using HERMES_PGO.'
+}
+if ($env:HERMES_PGO -eq 'generate' -and $Command -ne 'build') {
+    throw 'Use build windows-x64 to generate a training DLL.'
+}
 
 switch ($Command) {
     'sync' { Sync-Hermes }
