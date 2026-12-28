@@ -374,6 +374,8 @@ function Build-Hermes([hashtable]$Info, [string[]]$BuildTargets) {
                 $flags = "/clang:-flto=thin `"/clang:-fprofile-use=$(ConvertTo-CMakePath $profile)`""
                 $compiler = "lld-link, ThinLTO and PGO (profile SHA-256 $digest)"
             }
+            # Use portable static function names in training and optimized builds.
+            $flags += " /clang:-mllvm /clang:-static-func-strip-dirname-prefix=999"
             $arguments += "-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG -Wno-undef $flags"
             $arguments += "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /EHsc -Wno-undef $flags"
         }
@@ -439,7 +441,7 @@ Hermes ``hermesvm.dll`` built from facebook/hermes@$Revision for $($Info.Name),
 with the JSI and Hermes headers a host needs to create a runtime. It is a modified Hermes:
 the patches are in https://github.com/minion-js/hermes-sdk/tree/main/patches.
 
-Release: $Revision-minion.$MinionRelease
+Release: $CompilerVersion-minion.$MinionRelease
 
 ## Bytecode
 

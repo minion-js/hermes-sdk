@@ -214,3 +214,8 @@ same checkout, LLVM version and patches for training and packaging.
 
 When updating Hermes check the whole-archive option in `lib/CMakeLists.txt`
 against `profile.cmake`. Regenerate the profile for every compiler or source change.
+
+The Windows x64 minion.5 release includes the merged `windows-x64.profdata`.
+Verify it against SHA256SUMS and set HERMES_PGO to its absolute path to reuse
+the training data. Training and release builds use only the source basename
+for local function profiles. Review the decoded profile before distributing it.
